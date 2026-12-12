@@ -100,7 +100,8 @@ try {
             }
             $hddMode = $env:LARP_DSTORAGE_PRIO_HDD.Trim().ToLowerInvariant()
             if ([string]::IsNullOrWhiteSpace($env:LARP_DSTORAGE_IO)) {
-                $env:LARP_DSTORAGE_IO = 'direct'
+                # Match Hydra's conservative default. Direct I/O remains an explicit opt-in.
+                $env:LARP_DSTORAGE_IO = 'buffered'
             }
             if ([string]::IsNullOrWhiteSpace($env:LARP_DSTORAGE_RAW_CACHE)) {
                 $env:LARP_DSTORAGE_RAW_CACHE = '1'
@@ -110,7 +111,7 @@ try {
                     Write-Host 'Rotational HDD detected: Hydra Full streaming enabled; using the runtime RAM-aware worker count.'
                 } else {
                     $env:LARP_DSTORAGE_WORKERS = '2'
-                    Write-Host 'Rotational HDD detected: using Hydra Soft streaming and 2 DirectStorage workers (override with LARP_DSTORAGE_WORKERS).'
+                    Write-Host 'Rotational HDD detected: using Hydra Soft streaming, buffered reads and 2 DirectStorage workers (override with LARP_DSTORAGE_WORKERS).'
                 }
             } else {
                 Write-Host "Rotational HDD detected: Hydra $hddMode streaming enabled with $env:LARP_DSTORAGE_WORKERS DirectStorage workers."
