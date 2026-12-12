@@ -346,6 +346,63 @@ fn soft_bg_bytes_per_window() -> u64 {
 
 const SOFT_BG_WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// Whether the bounded HDD RAM read-ahead window is active.
+fn hdd_read_ahead_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_READAHEAD")
+            .ok()
+            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .unwrap_or(true)
+    })
+}
+
+fn hdd_read_ahead_slots() -> usize {
+    static SLOTS: OnceLock<usize> = OnceLock::new();
+    *SLOTS.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_READAHEAD_SLOTS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map_or(16, |value| value.clamp(1, 64))
+    })
+}
+
+fn hdd_read_ahead_block_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_READAHEAD_KB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map_or(256, |value| value.clamp(64, 1024))
+            .saturating_mul(1024)
+    })
+}
+
+fn hdd_read_ahead_max_request() -> usize {
+    (hdd_read_ahead_block_bytes() / 2).max(4096)
+}
+
+fn hdd_preempt_chunk_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_CHUNK_KB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map_or(512, |value| value.clamp(64, 4096))
+            .saturating_mul(1024)
+    })
+}
+
+fn world_priority_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_WORLD_PRIORITY")
+            .ok()
+            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .unwrap_or_else(hdd_priority_enabled)
+    })
+}
+
 /// Camera-velocity-aware streaming scheduling. Automatically follows the HDD mode
 /// unless explicitly overridden with LARP_CAMERA_VELOCITY_PREFETCH=0|1.
 pub fn camera_velocity_prefetch_enabled() -> bool {
@@ -498,14 +555,16 @@ fn stream_class_for_path(path: &str) -> u8 {
 fn effective_request_class(
     lane_class: usize,
     stream_class: Option<u8>,
+    world_priority: bool,
+    camera_prefetch: bool,
     speed_mps: f32,
     lookahead_m: f32,
     pending: usize,
 ) -> usize {
     match stream_class {
-        Some(0) if speed_mps >= 10.0 || lookahead_m >= 4.0 || pending > 64 => 0,
+        Some(2) if world_priority => 3,
+        Some(0) if camera_prefetch && (speed_mps >= 10.0 || lookahead_m >= 4.0 || pending > 64) => 0,
         Some(0 | 1) => 1,
-        Some(2) => 3,
         _ => lane_class.min(3),
     }
 }
@@ -636,17 +695,11 @@ impl File {
     }
 }
 
-/// Largest individual raw HDD read before another queued request may preempt it.
-const HDD_PREEMPT_CHUNK_BYTES: usize = 512 * 1024;
-/// The read-ahead window used by Hydra Soft mode.
-const HDD_READAHEAD_SLOTS: usize = 16;
-const HDD_READAHEAD_BLOCK: usize = 256 * 1024;
-const HDD_READAHEAD_MAX_REQ: usize = 128 * 1024;
 const HDD_READAHEAD_ALIGN_MASK: u64 = !4095u64;
 
 #[inline]
 fn hdd_chunk_len(remaining: usize) -> usize {
-    remaining.min(HDD_PREEMPT_CHUNK_BYTES)
+    remaining.min(hdd_preempt_chunk_bytes())
 }
 
 thread_local! {
@@ -838,7 +891,7 @@ struct HddReadAhead {
 impl HddReadAhead {
     fn new() -> Self {
         Self {
-            slots: (0..HDD_READAHEAD_SLOTS).map(|_| HddReadAheadSlot::empty()).collect(),
+            slots: (0..hdd_read_ahead_slots()).map(|_| HddReadAheadSlot::empty()).collect(),
             tick: 0,
         }
     }
@@ -847,7 +900,7 @@ impl HddReadAhead {
         if out.is_empty() {
             return Some(0);
         }
-        if cache_id == 0 || out.len() > HDD_READAHEAD_MAX_REQ {
+        if cache_id == 0 || out.len() > hdd_read_ahead_max_request() {
             return None;
         }
         let req_end = offset.checked_add(out.len() as u64)?;
@@ -890,14 +943,15 @@ impl HddReadAhead {
         if out.is_empty() {
             return Ok(0);
         }
-        if cache_id == 0 || out.len() > HDD_READAHEAD_MAX_REQ || offset.checked_add(out.len() as u64).is_none() {
+        if cache_id == 0 || out.len() > hdd_read_ahead_max_request() || offset.checked_add(out.len() as u64).is_none() {
             return raw_read(out, offset);
         }
         if let Some(count) = self.try_read_cached(cache_id, offset, out) {
             return Ok(count);
         }
         let base = offset & HDD_READAHEAD_ALIGN_MASK;
-        if base.checked_add(HDD_READAHEAD_BLOCK as u64).is_none() {
+        let block_bytes = hdd_read_ahead_block_bytes();
+        if base.checked_add(block_bytes as u64).is_none() {
             return raw_read(out, offset);
         }
         let relative = (offset - base) as usize;
@@ -919,10 +973,10 @@ impl HddReadAhead {
         slot.eof = false;
         let data = slot
             .data
-            .get_or_insert_with(|| vec![0u8; HDD_READAHEAD_BLOCK].into_boxed_slice());
+            .get_or_insert_with(|| vec![0u8; block_bytes].into_boxed_slice());
         let mut filled = 0usize;
         let mut hit_eof = false;
-        while filled < HDD_READAHEAD_BLOCK {
+        while filled < block_bytes {
             match raw_read(&mut data[filled..], base + filled as u64) {
                 Ok(0) => {
                     hit_eof = true;
@@ -1360,6 +1414,8 @@ impl Lanes {
         }
 
         let camera_prefetch_on = camera_velocity_prefetch_enabled();
+        let world_priority_on = world_priority_enabled();
+        let use_path_priority = camera_prefetch_on || world_priority_on;
         let camera_speed = if camera_prefetch_on { camera_speed_mps() } else { 0.0 };
         let camera_lookahead = if camera_prefetch_on { camera_lookahead_m() } else { 0.0 };
         let pending: usize = self
@@ -1372,8 +1428,16 @@ impl Lanes {
         let staged = self.staged;
         let staging = self.staging;
         let key = |lane: &Lane, seq: u64, request: &QueuedRequest| {
-            let class = if camera_prefetch_on {
-                effective_request_class(lane.class, request.stream_class, camera_speed, camera_lookahead, pending)
+            let class = if use_path_priority {
+                effective_request_class(
+                    lane.class,
+                    request.stream_class,
+                    world_priority_on,
+                    camera_prefetch_on,
+                    camera_speed,
+                    camera_lookahead,
+                    pending,
+                )
             } else {
                 lane.class
             };
@@ -1505,6 +1569,8 @@ impl Lanes {
         let staged = self.staged;
         let staging_limit = self.staging;
         let camera_prefetch_on = camera_velocity_prefetch_enabled();
+        let world_priority_on = world_priority_enabled();
+        let use_path_priority = camera_prefetch_on || world_priority_on;
         let camera_speed = if camera_prefetch_on { camera_speed_mps() } else { 0.0 };
         let camera_lookahead = if camera_prefetch_on { camera_lookahead_m() } else { 0.0 };
         let pending: usize = self
@@ -1523,8 +1589,16 @@ impl Lanes {
                 if staged > 0 && staged.saturating_add(need) > staging_limit {
                     continue;
                 }
-                let class = if camera_prefetch_on {
-                    effective_request_class(lane.class, request.stream_class, camera_speed, camera_lookahead, pending)
+                let class = if use_path_priority {
+                    effective_request_class(
+                        lane.class,
+                        request.stream_class,
+                        world_priority_on,
+                        camera_prefetch_on,
+                        camera_speed,
+                        camera_lookahead,
+                        pending,
+                    )
                 } else {
                     lane.class
                 };
@@ -1575,6 +1649,8 @@ impl Lanes {
             return None;
         }
         let camera_prefetch_on = camera_velocity_prefetch_enabled();
+        let world_priority_on = world_priority_enabled();
+        let use_path_priority = camera_prefetch_on || world_priority_on;
         let camera_speed = if camera_prefetch_on { camera_speed_mps() } else { 0.0 };
         let camera_lookahead = if camera_prefetch_on { camera_lookahead_m() } else { 0.0 };
         let pending: usize = self
@@ -1585,8 +1661,16 @@ impl Lanes {
         let cap = soft_bg_bytes_per_window();
         let blocked_by_window = self.lanes.values().any(|lane| {
             let Some((_, request, _, _)) = lane.reads.front() else { return false };
-            let class = if camera_prefetch_on {
-                effective_request_class(lane.class, request.stream_class, camera_speed, camera_lookahead, pending)
+            let class = if use_path_priority {
+                effective_request_class(
+                    lane.class,
+                    request.stream_class,
+                    world_priority_on,
+                    camera_prefetch_on,
+                    camera_speed,
+                    camera_lookahead,
+                    pending,
+                )
             } else {
                 lane.class
             };
@@ -2575,7 +2659,9 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         (|| -> Result<(), HRESULT> {
             let class = current_job_class();
             let use_readahead =
-                hdd_prio_mode().readahead_for(entry.soft_readahead) && entry.cache_id != 0;
+                hdd_prio_mode().readahead_for(entry.soft_readahead)
+                    && hdd_read_ahead_enabled()
+                    && entry.cache_id != 0;
             let arbiter = hdd_arbiter();
             let mut done = 0usize;
             while done < out.len() {
