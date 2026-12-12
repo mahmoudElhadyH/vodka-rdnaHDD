@@ -12,9 +12,9 @@ This fork keeps the upstream DirectStorage implementation and its existing decod
 ## Example PowerShell launch
 
 ```powershell
-$env:LARP_CACHE_DIR = 'D:\\VODKA-Cache'
+$env:LARP_CACHE_DIR = 'D:\VODKA-Cache'
 $env:LARP_DSTORAGE_CACHE_GB = '20'
-.\\play.ps1 -Game 'E:\\Games\\MyGame'
+.\play.ps1 -Game 'E:\Games\MyGame'
 ```
 
 Replace the paths with your actual SSD and game folders. The cache cap is a maximum, not a preallocated file; actual use grows as eligible decoded requests are cached.
