@@ -1,0 +1,87 @@
+name: Windows x64 build
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [hydra-hdd-optimization]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build portable Windows release
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: rustup toolchain install
+
+      - name: Locate DirectX Shader Compiler
+        shell: pwsh
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\\10\\bin'
+          $found = $null
+          if (Test-Path -LiteralPath $kits) {
+              $versions = Get-ChildItem -LiteralPath $kits -Directory -ErrorAction SilentlyContinue |
+                  Where-Object Name -Match '^\\d+\\.\\d+(\\.\\d+){0,2}$' |
+                  Sort-Object { [version]$_.Name } -Descending
+              foreach ($version in $versions) {
+                  $candidate = Join-Path $version.FullName 'x64\\dxc.exe'
+                  if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                      $found = $candidate
+                      break
+                  }
+              }
+          }
+          if (-not $found -and (Test-Path -LiteralPath 'C:\\VulkanSDK')) {
+              $candidate = Get-ChildItem -LiteralPath 'C:\\VulkanSDK' -Filter dxc.exe -Recurse -File -ErrorAction SilentlyContinue |
+                  Select-Object -First 1
+              if ($candidate) { $found = $candidate.FullName }
+          }
+          if (-not $found) {
+              throw 'DXC was not found in the Windows SDK or Vulkan SDK. The shader build requires dxc.exe.'
+          }
+          "DXC=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $found -help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "DXC failed to start: $found" }
+
+      - name: Cache Rust build output
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-x64-hydra
+
+      - name: Build and package portable release
+        shell: pwsh
+        run: .\\scripts\\build-release.ps1 -SkipInstaller
+
+      - name: Upload portable release
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-rdna-win64
+          if-no-files-found: error
+          path: |
+            dist/vodka-rdna-win64.zip
+            dist/SHA256SUMS.txt
