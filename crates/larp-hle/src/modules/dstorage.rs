@@ -157,7 +157,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id));
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id, &name));
     put(out, file)
 }
 
@@ -269,6 +269,25 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+fn hdd_priority_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_DSTORAGE_PRIO_HDD")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "soft" | "2" | "on" | "true")
+        )
+    })
+}
+
+fn is_soft_readahead_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let file = lower.rsplit(['\\', '/']).next().unwrap_or("");
+    file.ends_with(".ttpf") || file == "levels.rpf"
+}
+
 struct File {
     file: std::fs::File,
     /// Per-worker reopened handles so concurrent `seek_read` calls don't
@@ -278,15 +297,25 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// Stable path identity used by the HDD arbiter and its small read-ahead cache.
+    cache_id: u64,
+    /// Enabled only when the launcher identifies the game volume as a rotational HDD.
+    is_hdd: bool,
+    /// Hydra Soft mode limits read-ahead to these archive types.
+    soft_readahead: bool,
 }
 
 impl File {
-    fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
+    fn new(file: std::fs::File, id: Option<store::FileId>, name: &str) -> Self {
+        let cache_id = id.as_ref().map_or(0, store::FileId::cache_id);
         Self {
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id,
+            cache_id,
+            is_hdd: hdd_priority_enabled(),
+            soft_readahead: is_soft_readahead_path(name),
         }
     }
 
@@ -312,6 +341,325 @@ impl File {
         // SAFETY: freshly opened handle owned exclusively by this `File`.
         Some(unsafe { std::fs::File::from_raw_handle(handle) })
     }
+}
+
+/// Largest individual raw HDD read before another queued request may preempt it.
+const HDD_PREEMPT_CHUNK_BYTES: usize = 512 * 1024;
+/// The read-ahead window used by Hydra Soft mode.
+const HDD_READAHEAD_SLOTS: usize = 16;
+const HDD_READAHEAD_BLOCK: usize = 256 * 1024;
+const HDD_READAHEAD_MAX_REQ: usize = 128 * 1024;
+const HDD_READAHEAD_ALIGN_MASK: u64 = !4095u64;
+
+#[inline]
+fn hdd_chunk_len(remaining: usize) -> usize {
+    remaining.min(HDD_PREEMPT_CHUNK_BYTES)
+}
+
+thread_local! {
+    /// Priority class of the DirectStorage job currently running on this worker:
+    /// 0 = low, 1 = normal, 2 = high/realtime.
+    static CURRENT_JOB_CLASS: std::cell::Cell<u8> = const { std::cell::Cell::new(2) };
+}
+
+fn current_job_class() -> u8 {
+    CURRENT_JOB_CLASS.with(std::cell::Cell::get)
+}
+
+struct JobClassGuard(u8);
+
+impl JobClassGuard {
+    fn enter(class: u8) -> Self {
+        Self(CURRENT_JOB_CLASS.with(|current| current.replace(class)))
+    }
+}
+
+impl Drop for JobClassGuard {
+    fn drop(&mut self) {
+        CURRENT_JOB_CLASS.with(|current| current.set(self.0));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HddWaiter {
+    class: u8,
+    file_id: u64,
+    offset: u64,
+    waiter_id: u64,
+}
+
+struct HddArbiterState {
+    busy: bool,
+    granted: Option<u64>,
+    next_waiter_id: u64,
+    last_file_id: u64,
+    last_offset: u64,
+    waiters: Vec<HddWaiter>,
+}
+
+impl HddArbiterState {
+    fn new() -> Self {
+        Self {
+            busy: false,
+            granted: None,
+            next_waiter_id: 1,
+            last_file_id: 0,
+            last_offset: 0,
+            waiters: Vec::new(),
+        }
+    }
+
+    /// Highest request class wins; ties follow a C-LOOK sweep over the current file.
+    fn waiter_sort_key(&self, waiter: &HddWaiter) -> (std::cmp::Reverse<u8>, u8, u64, u64, u64) {
+        let same_file = self.last_file_id != 0 && waiter.file_id == self.last_file_id;
+        let (sweep_tier, file_group) = if same_file && waiter.offset >= self.last_offset {
+            (0u8, 0u64)
+        } else if same_file {
+            (1u8, 0u64)
+        } else {
+            (2u8, waiter.file_id)
+        };
+        (
+            std::cmp::Reverse(waiter.class),
+            sweep_tier,
+            file_group,
+            waiter.offset,
+            waiter.waiter_id,
+        )
+    }
+}
+
+struct HddArbiter {
+    state: Mutex<HddArbiterState>,
+    cv: Condvar,
+}
+
+struct HddArbiterGuard {
+    arbiter: &'static HddArbiter,
+}
+
+impl HddArbiter {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(HddArbiterState::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire(&'static self, class: u8, file_id: u64, offset: u64) -> HddArbiterGuard {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.busy && state.granted.is_none() && state.waiters.is_empty() {
+            state.busy = true;
+            if file_id != 0 {
+                state.last_file_id = file_id;
+            }
+            state.last_offset = offset;
+            return HddArbiterGuard { arbiter: self };
+        }
+        let waiter_id = state.next_waiter_id;
+        state.next_waiter_id = state.next_waiter_id.wrapping_add(1).max(1);
+        state.waiters.push(HddWaiter { class, file_id, offset, waiter_id });
+        while state.granted != Some(waiter_id) {
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.granted = None;
+        if file_id != 0 {
+            state.last_file_id = file_id;
+        }
+        state.last_offset = offset;
+        HddArbiterGuard { arbiter: self }
+    }
+
+    fn advance_head(&self, file_id: u64, new_offset: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if file_id != 0 {
+            state.last_file_id = file_id;
+        }
+        state.last_offset = new_offset;
+    }
+
+    fn has_higher_waiter(&self, class: u8) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiters
+            .iter()
+            .any(|waiter| waiter.class > class)
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.waiters.is_empty() {
+            state.busy = false;
+            state.granted = None;
+            return;
+        }
+        let best = (0..state.waiters.len())
+            .min_by_key(|&index| state.waiter_sort_key(&state.waiters[index]))
+            .unwrap_or(0);
+        let winner = state.waiters.swap_remove(best);
+        state.busy = true;
+        state.granted = Some(winner.waiter_id);
+        self.cv.notify_all();
+    }
+}
+
+impl Drop for HddArbiterGuard {
+    fn drop(&mut self) {
+        self.arbiter.release();
+    }
+}
+
+fn hdd_arbiter() -> &'static HddArbiter {
+    static ARBITER: OnceLock<HddArbiter> = OnceLock::new();
+    ARBITER.get_or_init(HddArbiter::new)
+}
+
+struct HddReadAheadSlot {
+    cache_id: u64,
+    base: u64,
+    valid_len: usize,
+    eof: bool,
+    last_used: u64,
+    data: Option<Box<[u8]>>,
+}
+
+impl HddReadAheadSlot {
+    fn empty() -> Self {
+        Self {
+            cache_id: 0,
+            base: 0,
+            valid_len: 0,
+            eof: false,
+            last_used: 0,
+            data: None,
+        }
+    }
+}
+
+struct HddReadAhead {
+    slots: Vec<HddReadAheadSlot>,
+    tick: u64,
+}
+
+impl HddReadAhead {
+    fn new() -> Self {
+        Self {
+            slots: (0..HDD_READAHEAD_SLOTS).map(|_| HddReadAheadSlot::empty()).collect(),
+            tick: 0,
+        }
+    }
+
+    fn try_read_cached(&mut self, cache_id: u64, offset: u64, out: &mut [u8]) -> Option<usize> {
+        if out.is_empty() {
+            return Some(0);
+        }
+        if cache_id == 0 || out.len() > HDD_READAHEAD_MAX_REQ {
+            return None;
+        }
+        let req_end = offset.checked_add(out.len() as u64)?;
+        for slot in &mut self.slots {
+            if slot.cache_id != cache_id || (slot.valid_len == 0 && !slot.eof) || offset < slot.base {
+                continue;
+            }
+            let slot_end = slot.base.saturating_add(slot.valid_len as u64);
+            if req_end <= slot_end {
+                self.tick = self.tick.wrapping_add(1);
+                slot.last_used = self.tick;
+                let relative = (offset - slot.base) as usize;
+                let data = slot.data.as_deref().expect("valid read-ahead slot has data");
+                out.copy_from_slice(&data[relative..relative + out.len()]);
+                return Some(out.len());
+            }
+            if slot.eof {
+                self.tick = self.tick.wrapping_add(1);
+                slot.last_used = self.tick;
+                if offset >= slot_end {
+                    return Some(0);
+                }
+                let relative = (offset - slot.base) as usize;
+                let count = (slot.valid_len - relative).min(out.len());
+                let data = slot.data.as_deref().expect("valid read-ahead slot has data");
+                out[..count].copy_from_slice(&data[relative..relative + count]);
+                return Some(count);
+            }
+        }
+        None
+    }
+
+    fn read_through(
+        &mut self,
+        cache_id: u64,
+        offset: u64,
+        out: &mut [u8],
+        mut raw_read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if cache_id == 0 || out.len() > HDD_READAHEAD_MAX_REQ || offset.checked_add(out.len() as u64).is_none() {
+            return raw_read(out, offset);
+        }
+        if let Some(count) = self.try_read_cached(cache_id, offset, out) {
+            return Ok(count);
+        }
+        let base = offset & HDD_READAHEAD_ALIGN_MASK;
+        if base.checked_add(HDD_READAHEAD_BLOCK as u64).is_none() {
+            return raw_read(out, offset);
+        }
+        let relative = (offset - base) as usize;
+        let victim = self
+            .slots
+            .iter()
+            .position(|slot| slot.cache_id == cache_id && slot.base == base)
+            .or_else(|| self.slots.iter().position(|slot| slot.valid_len == 0 && !slot.eof))
+            .unwrap_or_else(|| {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, slot)| slot.last_used)
+                    .map_or(0, |(index, _)| index)
+            });
+        let slot = &mut self.slots[victim];
+        slot.cache_id = 0;
+        slot.valid_len = 0;
+        slot.eof = false;
+        let data = slot
+            .data
+            .get_or_insert_with(|| vec![0u8; HDD_READAHEAD_BLOCK].into_boxed_slice());
+        let mut filled = 0usize;
+        let mut hit_eof = false;
+        while filled < HDD_READAHEAD_BLOCK {
+            match raw_read(&mut data[filled..], base + filled as u64) {
+                Ok(0) => {
+                    hit_eof = true;
+                    break;
+                }
+                Ok(count) => filled += count,
+                Err(error) => return Err(error),
+            }
+        }
+        if filled == 0 {
+            return Ok(0);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        slot.cache_id = cache_id;
+        slot.base = base;
+        slot.valid_len = filled;
+        slot.eof = hit_eof;
+        slot.last_used = self.tick;
+        let available = filled.saturating_sub(relative);
+        let count = available.min(out.len());
+        if count > 0 {
+            out[..count].copy_from_slice(&data[relative..relative + count]);
+        }
+        Ok(count)
+    }
+}
+
+fn hdd_read_ahead() -> &'static Mutex<HddReadAhead> {
+    static READ_AHEAD: OnceLock<Mutex<HddReadAhead>> = OnceLock::new();
+    READ_AHEAD.get_or_init(|| Mutex::new(HddReadAhead::new()))
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -446,6 +794,8 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
+    /// Effective scheduler class, mapped to 0=low, 1=normal, 2=high.
+    class: u8,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
@@ -600,7 +950,10 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = {
+            let _class_guard = JobClassGuard::enter(job.class);
+            execute(&job.request, job.into.as_ref())
+        };
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -721,6 +1074,7 @@ impl Lanes {
         Some(Job {
             lane: id,
             seq,
+            class: class.saturating_sub(1).min(2) as u8,
             request,
             into,
             staging,
@@ -1459,6 +1813,21 @@ fn retried(error: &std::io::Error) {
     }
 }
 
+/// One positional read, retrying only transient Windows resource failures.
+fn read_file_once(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    let mut waited = 0;
+    loop {
+        match file.seek_read(out, offset) {
+            Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
+                retried(&error);
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                waited += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
@@ -1469,26 +1838,87 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let owned = entry.reader();
     let file = owned.as_ref().unwrap_or(&entry.file);
-    let mut done = 0;
-    let mut waited = 0;
-    let result = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            // Windows out of a kernel resource for the moment (seen on PCs
-            // short of memory as hundreds of failed reads, then the title's
-            // assertion): wait and read again, for about two seconds at most.
-            Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
-                retried(&error);
-                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
-                waited += 1;
+
+    let result = if entry.is_hdd {
+        // Hydra Soft mode: split large HDD requests into bounded pieces so an
+        // urgent request can take the disk between chunks. Small reads from
+        // selected archives can be served from the 16 x 256 KiB RAM read-ahead.
+        (|| -> Result<(), HRESULT> {
+            let class = current_job_class();
+            let use_readahead = entry.soft_readahead && entry.cache_id != 0;
+            let arbiter = hdd_arbiter();
+            let mut done = 0usize;
+            while done < out.len() {
+                let chunk_len = hdd_chunk_len(out.len() - done);
+                let slice = &mut out[done..done + chunk_len];
+                let chunk_offset = request.offset + done as u64;
+
+                if use_readahead && slice.len() <= HDD_READAHEAD_MAX_REQ {
+                    let cached = hdd_read_ahead()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .try_read_cached(entry.cache_id, chunk_offset, slice);
+                    if let Some(count) = cached {
+                        if count == 0 {
+                            return Err(END_OF_FILE);
+                        }
+                        done += count;
+                        continue;
+                    }
+                }
+
+                let _guard = arbiter.acquire(class, entry.cache_id, chunk_offset);
+                let (read_result, raw_end) = {
+                    let mut raw_end = chunk_offset;
+                    let mut raw_read = |buffer: &mut [u8], at: u64| {
+                        let result = read_file_once(file, buffer, at);
+                        if let Ok(count) = result {
+                            raw_end = at.saturating_add(count as u64);
+                        }
+                        result
+                    };
+                    let result = if use_readahead && slice.len() <= HDD_READAHEAD_MAX_REQ {
+                        hdd_read_ahead()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .read_through(entry.cache_id, chunk_offset, slice, &mut raw_read)
+                    } else {
+                        raw_read(slice, chunk_offset)
+                    };
+                    (result, raw_end)
+                };
+                if raw_end > chunk_offset {
+                    arbiter.advance_head(entry.cache_id, raw_end);
+                }
+                drop(_guard);
+
+                match read_result {
+                    Ok(0) => return Err(END_OF_FILE),
+                    Ok(count) => {
+                        done += count;
+                        if done < out.len() && arbiter.has_higher_waiter(class) {
+                            std::thread::yield_now();
+                        }
+                    }
+                    Err(error) => return Err(from_win32(&error)),
+                }
             }
-            Err(error) => break Err(from_win32(&error)),
+            Ok(())
+        })()
+    } else {
+        let mut done = 0usize;
+        loop {
+            if done == out.len() {
+                break Ok(());
+            }
+            match read_file_once(file, &mut out[done..], request.offset + done as u64) {
+                Ok(0) => break Err(END_OF_FILE),
+                Ok(count) => done += count,
+                Err(error) => break Err(from_win32(&error)),
+            }
         }
     };
+
     if let Some(reader) = owned {
         entry.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
