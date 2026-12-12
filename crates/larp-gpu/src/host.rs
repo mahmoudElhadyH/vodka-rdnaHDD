@@ -1543,11 +1543,11 @@ pub fn on_report(report: fn()) {
 
 /// What the runtime prints with each report in every build, release too
 /// (`larp-hle` gameinput's line).
-static ON_EVERY_REPORT: OnceLock<fn()> = OnceLock::new();
+static ON_EVERY_REPORT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
-/// Sets what the runtime prints with each report, in every build.
+/// Adds what the runtime prints with each report, in every build.
 pub fn on_every_report(report: fn()) {
-    let _ = ON_EVERY_REPORT.set(report);
+    ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).push(report);
 }
 
 /// What each of the layer's threads that does a frame's work beside the
@@ -14649,7 +14649,8 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
-            if let Some(report) = ON_EVERY_REPORT.get() {
+            let reports = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for report in reports {
                 report();
             }
             #[cfg(feature = "diagnostics")]

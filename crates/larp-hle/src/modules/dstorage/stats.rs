@@ -1,4 +1,98 @@
-//! Diagnostics builds: what the storage requests are and where their time
+//! Low-overhead stream metrics are also collected in ordinary release builds.
+
+use std::sync::atomic::{AtomicU64, Ordering as MetricOrdering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+static HDD_READ_BYTES: AtomicU64 = AtomicU64::new(0);
+static HDD_READ_NS: AtomicU64 = AtomicU64::new(0);
+static HDD_READ_OPS: AtomicU64 = AtomicU64::new(0);
+static RAM_AHEAD_HITS: AtomicU64 = AtomicU64::new(0);
+static RAM_AHEAD_BYTES: AtomicU64 = AtomicU64::new(0);
+static SSD_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static SSD_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static PREDICTIVE_READ_BYTES: AtomicU64 = AtomicU64::new(0);
+static PREDICTIVE_READ_OPS: AtomicU64 = AtomicU64::new(0);
+static WORLD_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static NORMAL_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static BACKGROUND_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static STREAM_REPORT_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub(crate) fn hdd_read(bytes: usize, elapsed: Duration) {
+    if bytes == 0 { return; }
+    HDD_READ_BYTES.fetch_add(bytes as u64, MetricOrdering::Relaxed);
+    HDD_READ_NS.fetch_add(elapsed.as_nanos().min(u128::from(u64::MAX)) as u64, MetricOrdering::Relaxed);
+    HDD_READ_OPS.fetch_add(1, MetricOrdering::Relaxed);
+}
+
+pub(crate) fn ram_readahead_hit(bytes: usize) {
+    if bytes == 0 { return; }
+    RAM_AHEAD_HITS.fetch_add(1, MetricOrdering::Relaxed);
+    RAM_AHEAD_BYTES.fetch_add(bytes as u64, MetricOrdering::Relaxed);
+}
+
+pub(crate) fn ssd_cache_hit(bytes: usize) {
+    SSD_CACHE_HITS.fetch_add(1, MetricOrdering::Relaxed);
+    let _ = bytes;
+}
+
+pub(crate) fn ssd_cache_miss() {
+    SSD_CACHE_MISSES.fetch_add(1, MetricOrdering::Relaxed);
+}
+
+pub(crate) fn predictive_read(bytes: usize) {
+    if bytes == 0 { return; }
+    PREDICTIVE_READ_BYTES.fetch_add(bytes as u64, MetricOrdering::Relaxed);
+    PREDICTIVE_READ_OPS.fetch_add(1, MetricOrdering::Relaxed);
+}
+
+pub(crate) fn submitted(class: Option<u8>) {
+    match class {
+        Some(2) => { WORLD_REQUESTS.fetch_add(1, MetricOrdering::Relaxed); }
+        Some(0) => { BACKGROUND_REQUESTS.fetch_add(1, MetricOrdering::Relaxed); }
+        _ => { NORMAL_REQUESTS.fetch_add(1, MetricOrdering::Relaxed); }
+    }
+}
+
+fn take_metric(counter: &AtomicU64) -> u64 {
+    counter.swap(0, MetricOrdering::Relaxed)
+}
+
+/// Machine-readable, low-overhead storage snapshot for the launcher.
+pub(crate) fn report_stream(
+    waiting: usize,
+    running: usize,
+    camera_speed: f32,
+    camera_lookahead: f32,
+    camera_target: [f32; 3],
+) {
+    let now = Instant::now();
+    let seconds = {
+        let mut last = STREAM_REPORT_AT.lock().unwrap_or_else(|e| e.into_inner());
+        last.replace(now).map_or(5.0, |at| now.duration_since(at).as_secs_f64().max(0.001))
+    };
+    let hdd_bytes = take_metric(&HDD_READ_BYTES);
+    let hdd_ns = take_metric(&HDD_READ_NS);
+    let hdd_ops = take_metric(&HDD_READ_OPS);
+    let ram_hits = take_metric(&RAM_AHEAD_HITS);
+    let ram_bytes = take_metric(&RAM_AHEAD_BYTES);
+    let ssd_hits = take_metric(&SSD_CACHE_HITS);
+    let ssd_misses = take_metric(&SSD_CACHE_MISSES);
+    let predictive_bytes = take_metric(&PREDICTIVE_READ_BYTES);
+    let predictive_ops = take_metric(&PREDICTIVE_READ_OPS);
+    let world = take_metric(&WORLD_REQUESTS);
+    let normal = take_metric(&NORMAL_REQUESTS);
+    let background = take_metric(&BACKGROUND_REQUESTS);
+    let hdd_mbps = hdd_bytes as f64 / 1_000_000.0 / seconds;
+    let hdd_ms = if hdd_ops == 0 { 0.0 } else { hdd_ns as f64 / 1_000_000.0 / hdd_ops as f64 };
+    tracing::info!(
+        "VODKA_STREAM seconds={seconds:.2} hdd_mbps={hdd_mbps:.2} hdd_ms={hdd_ms:.2} hdd_ops={hdd_ops}          ram_hits={ram_hits} ram_hit_mb={:.2} ssd_hits={ssd_hits} ssd_misses={ssd_misses}          prefetch_ops={predictive_ops} prefetch_mb={:.2} world={world} normal={normal} background={background}          waiting={waiting} running={running} cam_speed={camera_speed:.1} lookahead={camera_lookahead:.1}          target_x={:.1} target_y={:.1} target_z={:.1}",
+        ram_bytes as f64 / 1_000_000.0,
+        predictive_bytes as f64 / 1_000_000.0,
+        camera_target[0], camera_target[1], camera_target[2],
+    );
+}
+
 //! goes, printed with the GPU side's report every five seconds
 //! (`larp_gpu::on_report`). Requests by kind (zlib, BCPack by BC format,
 //! both, plain) with their destination bytes, destination sizes, the

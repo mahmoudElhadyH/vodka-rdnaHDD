@@ -431,6 +431,7 @@ struct CameraVelocityTracker {
 
 static CAMERA_SPEED_BITS: AtomicU32 = AtomicU32::new(0);
 static CAMERA_LOOKAHEAD_BITS: AtomicU32 = AtomicU32::new(0);
+static CAMERA_TARGET_BITS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 impl CameraVelocityTracker {
     const TELEPORT_DISTANCE_M: f32 = 150.0;
@@ -484,9 +485,15 @@ impl CameraVelocityTracker {
     }
 }
 
-/// Called from the title's render-thread frame hook with the world-space camera position.
-pub fn update_camera_position(position: [f32; 3]) {
-    if !camera_velocity_prefetch_enabled() || !position.iter().all(|v| v.is_finite()) {
+/// Called from the title's render-thread hook with the world-space camera position
+/// and the viewport's forward axis. The predicted point is diagnostic and is
+/// intentionally not used as a file offset: the title's world-to-archive index
+/// is not exposed by this build.
+pub fn update_camera_prediction(position: [f32; 3], forward: [f32; 3]) {
+    if !camera_velocity_prefetch_enabled()
+        || !position.iter().all(|v| v.is_finite())
+        || !forward.iter().all(|v| v.is_finite())
+    {
         return;
     }
 
@@ -496,8 +503,17 @@ pub fn update_camera_position(position: [f32; 3]) {
         return;
     };
     let (speed, lookahead) = tracker.update(position, now);
+    let length = (forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2]).sqrt();
+    let direction = if length.is_finite() && length > 1.0e-4 {
+        [forward[0] / length, forward[1] / length, forward[2] / length]
+    } else {
+        [0.0; 3]
+    };
     CAMERA_SPEED_BITS.store(speed.to_bits(), Ordering::Relaxed);
     CAMERA_LOOKAHEAD_BITS.store(lookahead.to_bits(), Ordering::Relaxed);
+    for axis in 0..3 {
+        CAMERA_TARGET_BITS[axis].store((position[axis] + direction[axis] * lookahead).to_bits(), Ordering::Relaxed);
+    }
 }
 
 fn camera_speed_mps() -> f32 {
@@ -506,6 +522,10 @@ fn camera_speed_mps() -> f32 {
 
 fn camera_lookahead_m() -> f32 {
     f32::from_bits(CAMERA_LOOKAHEAD_BITS.load(Ordering::Relaxed))
+}
+
+fn camera_predicted_position() -> [f32; 3] {
+    std::array::from_fn(|axis| f32::from_bits(CAMERA_TARGET_BITS[axis].load(Ordering::Relaxed)))
 }
 
 /// File classes used to schedule submitted DirectStorage requests:
@@ -889,8 +909,16 @@ impl HddReadAheadSlot {
     }
 }
 
+struct HddSequenceSlot {
+    cache_id: u64,
+    last_end: u64,
+    streak: u8,
+    last_used: u64,
+}
+
 struct HddReadAhead {
     slots: Vec<HddReadAheadSlot>,
+    sequences: Vec<HddSequenceSlot>,
     tick: u64,
 }
 
@@ -898,8 +926,82 @@ impl HddReadAhead {
     fn new() -> Self {
         Self {
             slots: (0..hdd_read_ahead_slots()).map(|_| HddReadAheadSlot::empty()).collect(),
+            sequences: Vec::with_capacity(32),
             tick: 0,
         }
+    }
+
+    /// Recognize a forward, same-file access pattern before issuing speculative I/O.
+    fn observe_sequential(&mut self, cache_id: u64, offset: u64, len: usize) -> bool {
+        if cache_id == 0 || len == 0 {
+            return false;
+        }
+        let Some(end) = offset.checked_add(len as u64) else {
+            return false;
+        };
+        self.tick = self.tick.wrapping_add(1);
+        let index = self.sequences.iter().position(|slot| slot.cache_id == cache_id)
+            .or_else(|| self.sequences.iter().position(|slot| slot.cache_id == 0))
+            .unwrap_or_else(|| {
+                self.sequences.iter().enumerate().min_by_key(|(_, slot)| slot.last_used)
+                    .map_or(0, |(index, _)| index)
+            });
+        if index == self.sequences.len() {
+            self.sequences.push(HddSequenceSlot { cache_id, last_end: end, streak: 0, last_used: self.tick });
+            return false;
+        }
+        let slot = &mut self.sequences[index];
+        let adjacent_forward = offset >= slot.last_end && offset.saturating_sub(slot.last_end) <= 32 * 1024;
+        slot.streak = if adjacent_forward { slot.streak.saturating_add(1) } else { 0 };
+        slot.cache_id = cache_id;
+        slot.last_end = end;
+        slot.last_used = self.tick;
+        slot.streak >= 2
+    }
+
+    /// Fills a bounded RAM slot with a speculative, aligned block from this same file.
+    fn prefetch_block(
+        &mut self,
+        cache_id: u64,
+        base: u64,
+        mut raw_read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        if cache_id == 0 {
+            return Ok(0);
+        }
+        let block_bytes = hdd_read_ahead_block_bytes();
+        if self.slots.iter().any(|slot| slot.cache_id == cache_id && slot.base == base && slot.valid_len > 0) {
+            return Ok(0);
+        }
+        if base.checked_add(block_bytes as u64).is_none() {
+            return Ok(0);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let victim = self.slots.iter().position(|slot| slot.valid_len == 0 && !slot.eof)
+            .unwrap_or_else(|| self.slots.iter().enumerate().min_by_key(|(_, slot)| slot.last_used).map_or(0, |(index, _)| index));
+        let slot = &mut self.slots[victim];
+        slot.cache_id = 0;
+        slot.valid_len = 0;
+        slot.eof = false;
+        let data = slot.data.get_or_insert_with(|| vec![0u8; block_bytes].into_boxed_slice());
+        let mut filled = 0usize;
+        let mut hit_eof = false;
+        while filled < block_bytes {
+            match raw_read(&mut data[filled..], base + filled as u64) {
+                Ok(0) => { hit_eof = true; break; }
+                Ok(count) => filled += count,
+                Err(error) => return Err(error),
+            }
+        }
+        if filled == 0 {
+            return Ok(0);
+        }
+        slot.cache_id = cache_id;
+        slot.base = base;
+        slot.valid_len = filled;
+        slot.eof = hit_eof;
+        slot.last_used = self.tick;
+        Ok(filled)
     }
 
     fn try_read_cached(&mut self, cache_id: u64, offset: u64, out: &mut [u8]) -> Option<usize> {
@@ -1281,6 +1383,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::debug!(workers = started, mode = ?mode, "dstorage: workers");
+        larp_gpu::on_every_report(report_stream);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -1293,6 +1396,17 @@ impl Scheduler {
     }
 }
 
+fn report_stream() {
+    let (waiting, running) = depth_now();
+    stats::report_stream(
+        waiting,
+        running,
+        camera_speed_mps(),
+        camera_lookahead_m(),
+        camera_predicted_position(),
+    );
+}
+
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
@@ -1300,7 +1414,6 @@ pub fn use_cache(dir: std::path::PathBuf) {
 }
 
 /// Requests waiting for a worker and running, over every queue.
-#[cfg(feature = "diagnostics")]
 fn depth_now() -> (usize, usize) {
     let Some(scheduler) = scheduler() else {
         return (0, 0);
@@ -1921,6 +2034,7 @@ impl QueuedRequest {
         } else {
             file.map(|file| unsafe { &*file }.state.stream_class)
         };
+        stats::submitted(stream_class);
         Self { request, stream_class }
     }
 
@@ -2187,6 +2301,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             if let Some(stored) = stats::timed(Phase::Store, || wanted.get())
                 && stored.bytes().len() == size
             {
+                stats::ssd_cache_hit(stored.bytes().len());
                 stats::timed(Phase::Write, || {
                     into_destination(request, into, size, |out| {
                         out.copy_from_slice(stored.bytes());
@@ -2195,6 +2310,8 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 })
                 .map_err(|hr| fail(hr, "copying raw SSD cache hit"))?;
                 return Ok(Served::Stored);
+            } else {
+                stats::ssd_cache_miss();
             }
         }
         // A file read into a title address is bounced through normal host memory:
@@ -2226,6 +2343,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request), false);
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
+    if let Some(stored) = &stored {
+        stats::ssd_cache_hit(stored.bytes().len());
+    } else if wanted.is_some() {
+        stats::ssd_cache_miss();
+    }
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
@@ -2509,11 +2631,15 @@ fn read_file_once(
 ) -> std::io::Result<usize> {
     let mut waited = 0;
     loop {
+        let read_started = Instant::now();
         let result = if direct.is_some() && !entry.direct_io_disabled.load(Ordering::Acquire) {
             read_direct(direct.expect("checked Direct I/O handle"), out, offset)
         } else {
             buffered.seek_read(out, offset)
         };
+        if let Ok(count) = &result && entry.is_hdd {
+            stats::hdd_read(*count, read_started.elapsed());
+        }
         match result {
             Err(error) if direct.is_some() && direct_io_unsupported(&error) => {
                 if !entry.direct_io_disabled.swap(true, Ordering::AcqRel) {
@@ -2657,6 +2783,15 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let owned = if direct_owned.is_none() { entry.reader() } else { None };
     let file = owned.as_ref().unwrap_or(&entry.file);
     let direct_file = direct_owned.as_ref();
+    let use_readahead = entry.is_hdd
+        && hdd_prio_mode().readahead_for(entry.soft_readahead)
+        && hdd_read_ahead_enabled()
+        && entry.cache_id != 0;
+    let predictive_sequence = use_readahead
+        && entry.stream_class == 2
+        && camera_lookahead_m() >= 8.0
+        && hdd_read_ahead().lock().unwrap_or_else(|e| e.into_inner())
+            .observe_sequential(entry.cache_id, request.offset, out.len());
 
     let result = if entry.is_hdd {
         // Hydra Soft mode: split large HDD requests into bounded pieces so an
@@ -2664,10 +2799,6 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         // selected archives can be served from the 16 x 256 KiB RAM read-ahead.
         (|| -> Result<(), HRESULT> {
             let class = current_job_class();
-            let use_readahead =
-                hdd_prio_mode().readahead_for(entry.soft_readahead)
-                    && hdd_read_ahead_enabled()
-                    && entry.cache_id != 0;
             let arbiter = hdd_arbiter();
             let mut done = 0usize;
             while done < out.len() {
@@ -2681,6 +2812,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
                         .unwrap_or_else(|e| e.into_inner())
                         .try_read_cached(entry.cache_id, chunk_offset, slice);
                     if let Some(count) = cached {
+                        stats::ram_readahead_hit(count);
                         if count == 0 {
                             return Err(END_OF_FILE);
                         }
@@ -2740,6 +2872,31 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             }
         }
     };
+
+    if result.is_ok() && predictive_sequence && !out.is_empty() {
+        let block_bytes = hdd_read_ahead_block_bytes() as u64;
+        let end = request.offset.saturating_add(out.len() as u64);
+        let next_base = end.saturating_add(block_bytes - 1) / block_bytes * block_bytes;
+        let already_waiting = hdd_arbiter().has_higher_waiter(0);
+        if next_base > request.offset && !already_waiting {
+            let arbiter = hdd_arbiter();
+            let _guard = arbiter.acquire(0, entry.cache_id, next_base);
+            let prefetched = hdd_read_ahead()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prefetch_block(entry.cache_id, next_base, |buffer, at| {
+                    read_file_once(entry, file, direct_file, buffer, at)
+                });
+            if let Ok(bytes) = prefetched {
+                if bytes > 0 {
+                    arbiter.advance_head(entry.cache_id, next_base.saturating_add(bytes as u64));
+                    stats::predictive_read(bytes);
+                }
+            } else if let Err(error) = prefetched {
+                tracing::debug!(%error, "dstorage: speculative world-range read skipped");
+            }
+        }
+    }
 
     if let Some(reader) = owned {
         entry.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);

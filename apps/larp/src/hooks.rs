@@ -1156,11 +1156,18 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     if larp_hle::modules::dstorage::camera_velocity_prefetch_enabled() {
         if let Some(camera) = camera() {
             // The viewport matrix stores world position in its fourth row.
-            larp_hle::modules::dstorage::update_camera_position([
-                camera.matrix[3][0],
-                camera.matrix[3][1],
-                camera.matrix[3][2],
-            ]);
+            larp_hle::modules::dstorage::update_camera_prediction(
+                [
+                    camera.matrix[3][0],
+                    camera.matrix[3][1],
+                    camera.matrix[3][2],
+                ],
+                [
+                    -camera.matrix[2][0],
+                    -camera.matrix[2][1],
+                    -camera.matrix[2][2],
+                ],
+            );
         }
     }
     larp_hle::dlss::render_frame_begins();
