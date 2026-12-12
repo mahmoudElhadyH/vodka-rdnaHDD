@@ -269,17 +269,56 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
-fn hdd_priority_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("LARP_DSTORAGE_PRIO_HDD")
-                .ok()
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("1" | "soft" | "2" | "on" | "true")
-        )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HddPrioMode {
+    Off,
+    Soft,
+    Full,
+}
+
+impl HddPrioMode {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "full") => Self::Full,
+            Some("soft" | "2" | "on" | "true") => Self::Soft,
+            _ => Self::Off,
+        }
+    }
+
+    const fn is_on(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    const fn readahead_for(self, soft_eligible: bool) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Soft => soft_eligible,
+            Self::Off => false,
+        }
+    }
+}
+
+fn hdd_prio_mode() -> HddPrioMode {
+    static MODE: OnceLock<HddPrioMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = HddPrioMode::parse(
+            std::env::var("LARP_DSTORAGE_PRIO_HDD").ok().as_deref(),
+        );
+        match mode {
+            HddPrioMode::Full => tracing::info!(
+                "dstorage: Full HDD streaming enabled (global 256 KiB read-ahead, Direct I/O when supported, raw SSD cache)"
+            ),
+            HddPrioMode::Soft => tracing::info!(
+                "dstorage: Soft HDD streaming enabled (.ttpf/levels.rpf read-ahead, below-normal workers)"
+            ),
+            HddPrioMode::Off => {}
+        }
+        mode
     })
+}
+
+fn hdd_priority_enabled() -> bool {
+    hdd_prio_mode().is_on()
 }
 
 fn is_soft_readahead_path(path: &str) -> bool {
@@ -296,10 +335,13 @@ fn direct_io_requested() -> bool {
 }
 
 fn raw_hdd_cache_requested() -> bool {
-    matches!(
-        std::env::var("LARP_DSTORAGE_RAW_CACHE").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "on" | "true" | "yes")
-    )
+    match std::env::var("LARP_DSTORAGE_RAW_CACHE") {
+        Ok(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        ),
+        Err(_) => hdd_prio_mode() == HddPrioMode::Full,
+    }
 }
 
 struct File {
@@ -933,15 +975,23 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
+        let mode = hdd_prio_mode();
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let ecores = crate::modules::placement::background_ecores_count();
+        // Hydra Full asks for at least eight workers; retain VODKA's physical-RAM
+        // cap so a 16 GiB machine still defaults to four rather than oversubscribing.
+        let target_parallelism = if mode == HddPrioMode::Full {
+            parallelism.max(8)
+        } else {
+            parallelism
+        };
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|n| n.trim().parse::<usize>().ok())
             .map_or_else(
                 || {
-                    let base = dstorage_workers_for(total_ram_gib(), parallelism);
+                    let base = dstorage_workers_for(total_ram_gib(), target_parallelism);
                     if ecores >= 4 { base.min(ecores) } else { base }
                 },
                 |n| n.clamp(1, 64),
@@ -950,11 +1000,11 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, mode))
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::debug!(workers = started, mode = ?mode, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -987,17 +1037,22 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, mode: HddPrioMode) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
+    // Full runs at NORMAL to keep streaming responsive; Soft stays BELOW_NORMAL
+    // to preserve more CPU headroom for the game on HDD-bound scenes.
     unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
-        );
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            THREAD_PRIORITY_NORMAL,
+        };
+        let priority = if mode == HddPrioMode::Soft {
+            THREAD_PRIORITY_BELOW_NORMAL
+        } else {
+            THREAD_PRIORITY_NORMAL
+        };
+        SetThreadPriority(GetCurrentThread(), priority);
     }
     let mut lanes = scheduler.lock();
     loop {
@@ -2073,7 +2128,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         // selected archives can be served from the 16 x 256 KiB RAM read-ahead.
         (|| -> Result<(), HRESULT> {
             let class = current_job_class();
-            let use_readahead = entry.soft_readahead && entry.cache_id != 0;
+            let use_readahead =
+                hdd_prio_mode().readahead_for(entry.soft_readahead) && entry.cache_id != 0;
             let arbiter = hdd_arbiter();
             let mut done = 0usize;
             while done < out.len() {
@@ -2245,6 +2301,21 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn hdd_priority_modes_select_the_expected_read_ahead_scope() {
+        assert_eq!(HddPrioMode::parse(None), HddPrioMode::Off);
+        assert_eq!(HddPrioMode::parse(Some("0")), HddPrioMode::Off);
+        assert_eq!(HddPrioMode::parse(Some("soft")), HddPrioMode::Soft);
+        assert_eq!(HddPrioMode::parse(Some("2")), HddPrioMode::Soft);
+        assert_eq!(HddPrioMode::parse(Some("1")), HddPrioMode::Full);
+        assert_eq!(HddPrioMode::parse(Some("full")), HddPrioMode::Full);
+        assert!(HddPrioMode::Soft.readahead_for(true));
+        assert!(!HddPrioMode::Soft.readahead_for(false));
+        assert!(HddPrioMode::Full.readahead_for(true));
+        assert!(HddPrioMode::Full.readahead_for(false));
+        assert!(!HddPrioMode::Off.readahead_for(true));
+    }
 
     #[test]
     fn direct_io_layout_covers_unaligned_reads_without_overrunning_the_scratch_buffer() {
