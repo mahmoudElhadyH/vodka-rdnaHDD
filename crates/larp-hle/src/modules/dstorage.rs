@@ -2921,8 +2921,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if result.is_ok() && predictive_sequence && !out.is_empty() {
         let block_bytes = hdd_read_ahead_block_bytes() as u64;
         let end = request.offset.saturating_add(out.len() as u64);
-        let last_page = end.saturating_sub(1) & HDD_READAHEAD_ALIGN_MASK;
-        let next_base = last_page.saturating_add(block_bytes);
+        let next_base = end.saturating_add(block_bytes - 1) / block_bytes * block_bytes;
         let already_waiting = hdd_arbiter().has_higher_waiter(0);
         if next_base > request.offset && !already_waiting {
             let arbiter = hdd_arbiter();
@@ -3352,6 +3351,21 @@ mod camera_velocity_streaming_tests {
         assert!(hdd_chunk_len(4 << 20, true) <= DIRECT_IO_MAX_READ - DIRECT_IO_SECTOR);
         assert_eq!(hdd_chunk_len(1024, true), 1024);
         assert_eq!(configured >= 64 * 1024, true);
+    }
+
+    #[test]
+    fn sequential_tracker_keeps_independent_archive_sequences() {
+        let mut tracker = HddReadAhead {
+            slots: Vec::new(),
+            sequences: Vec::with_capacity(32),
+            tick: 0,
+        };
+        assert!(!tracker.observe_sequential(11, 0, 4096));
+        assert!(!tracker.observe_sequential(22, 0, 4096));
+        assert!(!tracker.observe_sequential(11, 4096, 4096));
+        assert!(!tracker.observe_sequential(22, 4096, 4096));
+        assert!(tracker.observe_sequential(11, 8192, 4096));
+        assert!(tracker.observe_sequential(22, 8192, 4096));
     }
 
     #[test]
