@@ -559,6 +559,11 @@ fn stream_class_for_path(path: &str) -> u8 {
         || lower.contains("/navmesh/")
         || lower.contains("\\roads\\")
         || lower.contains("/roads/")
+        || lower.contains("\\buildings\\")
+        || lower.contains("/buildings/")
+        || file.ends_with(".ymap")
+        || file.ends_with(".ytyp")
+        || file.ends_with(".ydr")
         || file.starts_with("col_")
         || file.contains("_col_")
         || file.contains("_col.")
@@ -3400,6 +3405,8 @@ mod camera_velocity_streaming_tests {
         assert_eq!(stream_class_for_path(r"D:\game\x64\movies.rpf"), 0);
         assert_eq!(stream_class_for_path(r"D:\game\x64\levels.rpf"), 2);
         assert_eq!(stream_class_for_path(r"D:\game\x64\collision\city.ybn"), 2);
+        assert_eq!(stream_class_for_path(r"D:\game\buildings\downtown.ymap"), 2);
+        assert_eq!(stream_class_for_path(r"D:\game\buildings\downtown.ydr"), 2);
         assert_eq!(stream_class_for_path(r"D:\game\x64\props.ttpf"), 1);
         assert!(is_soft_readahead_path(r"D:\game\roads\main.ybn"));
         assert!(is_soft_readahead_path(r"D:\game\buildings\downtown.ymap"));
