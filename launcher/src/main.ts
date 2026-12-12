@@ -3300,7 +3300,9 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
     key === 'dstorageReadaheadKb' ||
     key === 'dstorageChunkKb' ||
     key === 'dstorageSoftBgConc' ||
-    key === 'dstorageSoftMbPerFrame'
+    key === 'dstorageSoftMbPerFrame' ||
+    key === 'streamPrefetchMinRamMb' ||
+    key === 'streamPrefetchMinVramMb'
   ) {
     value = Number(target.value)
   }
