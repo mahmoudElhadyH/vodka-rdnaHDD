@@ -501,6 +501,11 @@ impl FileId {
             time: meta.last_write_time(),
         })
     }
+
+    /// Stable per-path identity for the bounded HDD read-ahead slots.
+    pub(crate) fn cache_id(&self) -> u64 {
+        self.path_hash
+    }
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
