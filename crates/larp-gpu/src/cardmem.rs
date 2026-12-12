@@ -250,6 +250,7 @@ pub fn predictive_prefetch_memory_tier(
         // supplied through dwLength as required by GlobalMemoryStatusEx.
         let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: the initialized structure is writable and dwLength matches its size.
         if unsafe { GlobalMemoryStatusEx(&mut memory) } != 0 {
             stream_prefetch_tier_from_sample(
                 memory.ullAvailPhys,
