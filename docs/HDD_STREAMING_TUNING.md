@@ -9,21 +9,33 @@ This fork keeps the upstream DirectStorage implementation and its existing decod
 - Keep `LARP_DATA_DIR` on a drive with enough free space for saves and settings.
 - The decoded DirectStorage cache is controlled by `LARP_DSTORAGE_CACHE_GB`. This fork defaults to 20 GiB; set a smaller value when the SSD has less available space. The launcher detects the game drive's reported media type and caps DirectStorage at two workers on a rotational HDD, unless `LARP_DSTORAGE_WORKERS` is explicitly set.
 
+## HDD streaming options
+
+The launcher detects a rotational HDD for the game volume and enables these options for Play unless an explicit environment override is present:
+
+- `LARP_DSTORAGE_PRIO_HDD=soft`: 512 KiB maximum HDD read chunks, priority-aware C-LOOK arbitration, and a 16-slot × 256 KiB RAM read-ahead window for small reads from `.ttpf` and `levels.rpf`.
+- `LARP_DSTORAGE_IO=direct`: attempt Windows unbuffered Direct I/O using per-worker overlapped handles. Reads are aligned to 4 KiB sectors; the runtime falls back to buffered reads per file if the drive or driver rejects the unbuffered request. Use `LARP_DSTORAGE_IO=buffered` to disable it.
+- `LARP_DSTORAGE_RAW_CACHE=1`: allow small, file-backed, uncompressed HDD reads (up to 256 KiB) to use the existing persistent SSD store. Cache keys include the file identity, offset, sizes and transform bits; records are CRC-checked. The first miss still reads from HDD and is queued for background storage; later exact requests can be served from the SSD cache. Set this to `0` to disable raw caching.
+
+The decoded BCPack cache and raw-read cache share the same store and its 20 GiB default cap. This is a maximum, not a preallocated file. The writer is background and bounded; cache misses remain on the normal read path.
+
 ## Example PowerShell launch
 
 ```powershell
 $env:LARP_CACHE_DIR = 'D:\VODKA-Cache'
 $env:LARP_DSTORAGE_CACHE_GB = '20'
+$env:LARP_DSTORAGE_IO = 'direct'
+$env:LARP_DSTORAGE_RAW_CACHE = '1'
 .\play.ps1 -Game 'E:\Games\MyGame'
 ```
 
-Replace the paths with your actual SSD and game folders. The cache cap is a maximum, not a preallocated file; actual use grows as eligible decoded requests are cached.
+Replace the paths with your actual SSD and game folders. When using `vodka-launcher.exe`, the HDD options above are set automatically for a detected rotational game drive; the explicit settings are useful when launching with `play.ps1` or overriding the defaults.
 
 ## Important limitations
 
 - The DirectStorage scheduler already has weighted request priorities, staging-buffer backpressure, bounded head-of-line bypass, and independent file handles per worker. Do not add a second competing scheduler around it.
 - On HDD-backed game drives, the launcher uses a conservative two-worker default to limit competing random reads. On SSD or unknown media, the upstream worker policy remains in place.
 - The persistent store caches decoded BCPack file requests; it is not a transparent full copy of the game and does not imply every HDD read is served from SSD.
-- No Direct I/O / raw-cache path is enabled by this document. Such a path needs alignment, fallback, and correctness tests against the title's actual I/O patterns before being enabled.
+- Direct I/O and raw caching are enabled only for detected HDD game files. Direct I/O has a buffered fallback, while raw-cache entries are limited to exact small raw reads and CRC-checked. These paths still need cold/warm in-game validation on each drive and driver.
 - Moving the cache to SSD can improve cache hits and shader/pipeline access, but first-time uncached reads still come from the HDD.
 - Verify improvements with repeatable cold-cache and warm-cache tests. Record HDD active time, read throughput, frame pacing, and time until world geometry appears.
