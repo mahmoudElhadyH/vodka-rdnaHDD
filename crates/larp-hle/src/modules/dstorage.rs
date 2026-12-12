@@ -1833,7 +1833,8 @@ fn request_is_fast_no_hdd(request: &Request) -> bool {
         return true;
     };
     // SAFETY: queued requests hold a reference to the opened file object.
-    let file = &unsafe { &*file }.state;
+    let instance = unsafe { &*file };
+    let file = &instance.state;
     if !file.is_hdd {
         return true;
     }
