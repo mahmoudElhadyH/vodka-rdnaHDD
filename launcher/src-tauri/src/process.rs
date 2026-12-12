@@ -386,10 +386,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
                     child.env("LARP_DSTORAGE_WORKERS", workers);
                 }
             }
-            // Direct I/O is attempted only for HDD-backed files. The runtime
-            // falls back per file if the volume or driver rejects unbuffered reads.
+            // Match Hydra's conservative default: use ordinary buffered handles.
+            // Direct I/O remains available as an explicit user override for testing.
             if std::env::var_os("LARP_DSTORAGE_IO").is_none() {
-                child.env("LARP_DSTORAGE_IO", "direct");
+                child.env("LARP_DSTORAGE_IO", "buffered");
             }
             // Reuse the existing bounded 20 GiB SSD store for small raw HDD reads.
             if std::env::var_os("LARP_DSTORAGE_RAW_CACHE").is_none() {
