@@ -54,6 +54,25 @@ use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
 
+/// The title's five-worker affinity mask inside `frame_run_render_phases`.
+/// When adding recording workers, widen it so they can use the other logical
+/// processors instead of remaining constrained to the original five.
+const AFFINITY_MASK_SITE: larp_game::subrender::Site = larp_game::subrender::Site {
+    rva: 0x043C_3977,
+    old: &[0xC7, 0x44, 0x24, 0x20, 0x00, 0x1F, 0x00, 0x00],
+};
+const AFFINITY_MASK_UNCONSTRAINED: [u8; 8] =
+    [0xC7, 0x44, 0x24, 0x20, 0xFF, 0xFF, 0xFF, 0xFF];
+
+/// Whether the added recording workers may use all logical processors.
+/// Unset and `fast` enable the wider mask; `keep` or `free` leave the
+/// executable's original affinity instruction untouched.
+fn title_affinity_is_fast(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "free" | "keep")
+    })
+}
+
 struct Live {
     table: &'static Subrender,
     base: usize,
@@ -241,6 +260,15 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_affinity_is_fast_by_default_and_can_be_kept() {
+        assert!(title_affinity_is_fast(None));
+        assert!(title_affinity_is_fast(Some("fast")));
+        assert!(title_affinity_is_fast(Some("FAST")));
+        assert!(!title_affinity_is_fast(Some("keep")));
+        assert!(!title_affinity_is_fast(Some("FREE")));
+    }
 
     #[test]
     fn clearing_reused_record_preserves_cached_cells() {
@@ -922,6 +950,30 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    // The executable's default 0x1F00 mask leaves six-to-eight recording
+    // workers competing for only five logical processors. Match Hydra's
+    // verified Group 19 patch; keep it optional for affinity-sensitive PCs.
+    if threads > BUILT
+        && title_affinity_is_fast(std::env::var("LARP_TITLE_AFFINITY").ok().as_deref())
+    {
+        match patch(
+            "subrender affinity mask",
+            AFFINITY_MASK_SITE.rva,
+            AFFINITY_MASK_SITE.old,
+            &AFFINITY_MASK_UNCONSTRAINED,
+        ) {
+            Ok(()) => tracing::debug!(
+                rva = format_args!("{:#x}", AFFINITY_MASK_SITE.rva),
+                "recording threads: widened the title affinity mask for added workers"
+            ),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "recording threads: could not widen the title affinity mask"
+            ),
+        }
+    }
+    // Count last: all preceding patches are verified before the title sees
+    // a worker count above its built-in five.
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }

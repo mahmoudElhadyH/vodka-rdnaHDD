@@ -264,6 +264,9 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
+| `LARP_SUBRENDER_WORKERS=8` | Use eight title recording threads instead of the built-in five (supported range: 6–8). |
+| `LARP_TITLE_AFFINITY=keep` | Keep the executable's original five-processor affinity mask; by default, added recording workers can use the other logical processors. |
+| `LARP_DSTORAGE_CACHE_GB=20` | Cap the persistent cache of file-backed BCPack decode results at 20 GiB (default 256 GiB). Set `LARP_CACHE_DIR` to a folder on your SSD to place the cache there. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
