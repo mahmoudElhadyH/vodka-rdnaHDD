@@ -563,6 +563,7 @@ fn effective_request_class(
 ) -> usize {
     match stream_class {
         Some(2) if world_priority => 3,
+        Some(2) => 1,
         Some(0) if !camera_prefetch => 0,
         Some(0) if speed_mps >= 10.0 || lookahead_m >= 4.0 || pending > 64 => 0,
         Some(0 | 1) => 1,
@@ -3146,7 +3147,7 @@ mod camera_velocity_streaming_tests {
         assert_eq!(effective_request_class(3, Some(0), true, true, 12.0, 8.0, 10), 0);
         assert_eq!(effective_request_class(3, Some(0), true, true, 0.0, 0.0, 65), 0);
         assert_eq!(effective_request_class(3, Some(2), true, false, 20.0, 24.0, 100), 3);
-        assert_eq!(effective_request_class(3, Some(2), false, false, 20.0, 24.0, 100), 3);
+        assert_eq!(effective_request_class(3, Some(2), false, false, 20.0, 24.0, 100), 1);
         assert_eq!(effective_request_class(3, None, true, false, 20.0, 24.0, 100), 3);
         assert_eq!(effective_request_class(3, Some(2), false, false, 0.0, 0.0, 0), 3);
     }
