@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.3 — reflection and ray-tracing fixes
+
+- **Square blocks in car paint and glass reflections**: the two screen-space reflection pre-passes run as the console runs them (from SousaTrashBin/larp).
+- **Ray-traced shadow and occlusion rays** keep their range check consistent with what the GPU traces when it flushes tiny values to zero (larp #4550, via SousaTrashBin/larp).
+- **Shadow draws wait for their shaders** if pipeline compiling is set to skip (`LARP_SHADOW_WAIT=0` turns it off).
+
 ## 1.2.2 — car glass and a streaming crash
 
 - **Car glass no longer black or flickering on RX 6000/7000.** The breakable-glass pass was left out on every AMD card because AMD's compiler crashes on it on RX 9000; it is now made on RDNA 2 and RDNA 3 (tested on an RX 7900 XTX) and left out only on other AMD cards (`LARP_AMD_GLASS_PREPASS=1`/`0` overrides).
