@@ -268,6 +268,18 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_DSTORAGE_PRIO_HDD",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_DSTORAGE_IO",
+    "LARP_DSTORAGE_RAW_CACHE",
+    "LARP_DSTORAGE_READAHEAD",
+    "LARP_DSTORAGE_READAHEAD_SLOTS",
+    "LARP_DSTORAGE_READAHEAD_KB",
+    "LARP_DSTORAGE_CHUNK_KB",
+    "LARP_DSTORAGE_WORLD_PRIORITY",
+    "LARP_DSTORAGE_SOFT_BG_CONC",
+    "LARP_DSTORAGE_SOFT_MB_PER_FRAME",
+    "LARP_CAMERA_VELOCITY_PREFETCH",
     "LARP_SKIP_INTRO",
 ];
 
@@ -369,31 +381,38 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .env("LARP_CACHE_DIR", &paths.cache_dir);
     if kind == Kind::Play {
         let rotational = rotational_game_drive(&paths.game_dir);
-        if rotational == Some(true) {
-            // Soft is the conservative default. When the user explicitly selects
-            // Full, leave worker count unset so the runtime can apply its RAM-aware
-            // Full policy (rather than overriding it with the Soft two-worker cap).
-            let requested_mode = std::env::var("LARP_DSTORAGE_PRIO_HDD")
-                .unwrap_or_else(|_| "soft".to_owned())
-                .trim()
-                .to_ascii_lowercase();
-            if std::env::var_os("LARP_DSTORAGE_PRIO_HDD").is_none() {
-                child.env("LARP_DSTORAGE_PRIO_HDD", "soft");
+        let storage = &config.launch;
+        let effective_mode = match storage.dstorage_hdd_mode.as_str() {
+            "off" => None,
+            "soft" => Some("soft"),
+            "full" => Some("full"),
+            // Auto is deliberately conservative: enable the HDD scheduler only
+            // when Windows positively identifies the game volume as rotational.
+            _ if rotational == Some(true) => Some("soft"),
+            _ => None,
+        };
+
+        if let Some(mode) = effective_mode {
+            child.env("LARP_DSTORAGE_PRIO_HDD", mode);
+            if let Some(workers) = storage.dstorage_workers {
+                child.env("LARP_DSTORAGE_WORKERS", workers.to_string());
+            } else if mode == "soft" {
+                child.env("LARP_DSTORAGE_WORKERS", "2");
             }
-            let full_mode = matches!(requested_mode.as_str(), "1" | "full");
-            if !full_mode && std::env::var_os("LARP_DSTORAGE_WORKERS").is_none() {
-                if let Some(workers) = automatic_dstorage_workers(rotational, false) {
-                    child.env("LARP_DSTORAGE_WORKERS", workers);
-                }
-            }
-            // Match Hydra's conservative default: use ordinary buffered handles.
-            // Direct I/O remains available as an explicit user override for testing.
-            if std::env::var_os("LARP_DSTORAGE_IO").is_none() {
-                child.env("LARP_DSTORAGE_IO", "buffered");
-            }
-            // Reuse the existing bounded 20 GiB SSD store for small raw HDD reads.
-            if std::env::var_os("LARP_DSTORAGE_RAW_CACHE").is_none() {
-                child.env("LARP_DSTORAGE_RAW_CACHE", "1");
+            child
+                .env("LARP_DSTORAGE_IO", &storage.dstorage_io)
+                .env("LARP_DSTORAGE_RAW_CACHE", if storage.dstorage_raw_cache { "1" } else { "0" })
+                .env("LARP_DSTORAGE_READAHEAD", if storage.dstorage_readahead { "1" } else { "0" })
+                .env("LARP_DSTORAGE_READAHEAD_SLOTS", storage.dstorage_readahead_slots.to_string())
+                .env("LARP_DSTORAGE_READAHEAD_KB", storage.dstorage_readahead_kb.to_string())
+                .env("LARP_DSTORAGE_CHUNK_KB", storage.dstorage_chunk_kb.to_string())
+                .env("LARP_DSTORAGE_WORLD_PRIORITY", if storage.dstorage_world_priority { "1" } else { "0" })
+                .env("LARP_CAMERA_VELOCITY_PREFETCH", if storage.dstorage_camera_prefetch { "1" } else { "0" });
+
+            if mode == "soft" {
+                child
+                    .env("LARP_DSTORAGE_SOFT_BG_CONC", storage.dstorage_soft_bg_conc.to_string())
+                    .env("LARP_DSTORAGE_SOFT_MB_PER_FRAME", storage.dstorage_soft_mb_per_frame.to_string());
             }
         }
     }
