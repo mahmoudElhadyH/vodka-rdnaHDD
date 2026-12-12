@@ -1872,8 +1872,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
                     let mut raw_end = chunk_offset;
                     let mut raw_read = |buffer: &mut [u8], at: u64| {
                         let result = read_file_once(file, buffer, at);
-                        if let Ok(count) = result {
-                            raw_end = at.saturating_add(count as u64);
+                        if let Ok(count) = &result {
+                            raw_end = at.saturating_add(*count as u64);
                         }
                         result
                     };
