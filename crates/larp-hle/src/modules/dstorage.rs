@@ -563,7 +563,8 @@ fn effective_request_class(
 ) -> usize {
     match stream_class {
         Some(2) if world_priority => 3,
-        Some(0) if camera_prefetch && (speed_mps >= 10.0 || lookahead_m >= 4.0 || pending > 64) => 0,
+        Some(0) if !camera_prefetch => 0,
+        Some(0) if speed_mps >= 10.0 || lookahead_m >= 4.0 || pending > 64 => 0,
         Some(0 | 1) => 1,
         _ => lane_class.min(3),
     }
@@ -698,8 +699,10 @@ impl File {
 const HDD_READAHEAD_ALIGN_MASK: u64 = !4095u64;
 
 #[inline]
-fn hdd_chunk_len(remaining: usize) -> usize {
-    remaining.min(hdd_preempt_chunk_bytes())
+fn hdd_chunk_len(remaining: usize, direct_io: bool) -> usize {
+    let configured = hdd_preempt_chunk_bytes();
+    let cap = if direct_io { configured.min(DIRECT_IO_MAX_READ) } else { configured };
+    remaining.min(cap)
 }
 
 thread_local! {
@@ -2665,7 +2668,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             let arbiter = hdd_arbiter();
             let mut done = 0usize;
             while done < out.len() {
-                let chunk_len = hdd_chunk_len(out.len() - done);
+                let chunk_len = hdd_chunk_len(out.len() - done, direct_file.is_some());
                 let slice = &mut out[done..done + chunk_len];
                 let chunk_offset = request.offset + done as u64;
 
@@ -3139,6 +3142,7 @@ mod camera_velocity_streaming_tests {
     #[test]
     fn fast_camera_motion_demotes_background_but_not_world_data() {
         assert_eq!(effective_request_class(3, Some(0), true, true, 0.0, 0.0, 10), 1);
+        assert_eq!(effective_request_class(3, Some(0), true, false, 0.0, 0.0, 10), 0);
         assert_eq!(effective_request_class(3, Some(0), true, true, 12.0, 8.0, 10), 0);
         assert_eq!(effective_request_class(3, Some(0), true, true, 0.0, 0.0, 65), 0);
         assert_eq!(effective_request_class(3, Some(2), true, false, 20.0, 24.0, 100), 3);
