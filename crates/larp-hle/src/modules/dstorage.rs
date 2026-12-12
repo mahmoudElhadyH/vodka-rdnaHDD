@@ -594,7 +594,18 @@ fn effective_request_class(
 fn is_soft_readahead_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let file = lower.rsplit(['\\', '/']).next().unwrap_or("");
-    file.ends_with(".ttpf") || file == "levels.rpf"
+    file.ends_with(".ttpf")
+        || file == "levels.rpf"
+        || file.ends_with(".ybn")
+        || file.ends_with(".ybd")
+        || file.ends_with(".ynv")
+        || file.ends_with(".ynd")
+        || file.ends_with(".ymap")
+        || file.ends_with(".ytyp")
+        || ["\\collision\\", "/collision/", "\\bounds\\", "/bounds/", "\\physics\\", "/physics/",
+            "\\navmesh\\", "/navmesh/", "\\roads\\", "/roads/", "\\buildings\\", "/buildings/"]
+            .iter()
+            .any(|part| lower.contains(part))
 }
 
 /// Direct I/O is opt-in: ordinary buffered handles remain the default on HDD,
@@ -2816,6 +2827,25 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let use_readahead = entry.is_hdd
+        && hdd_prio_mode().readahead_for(entry.soft_readahead)
+        && hdd_read_ahead_enabled()
+        && entry.cache_id != 0;
+    if use_readahead && out.len() <= hdd_read_ahead_max_request() {
+        let cached = hdd_read_ahead()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_read_cached(entry.cache_id, request.offset, out);
+        if let Some(count) = cached {
+            stats::ram_readahead_hit(count);
+            if count == 0 {
+                return Err(END_OF_FILE);
+            }
+            if count == out.len() {
+                return Ok(());
+            }
+        }
+    }
     if entry.is_hdd
         && request.options & (ZLIB | BCPACK) == 0
         && raw_hdd_cache_requested()
@@ -2828,10 +2858,6 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let owned = if direct_owned.is_none() { entry.reader() } else { None };
     let file = owned.as_ref().unwrap_or(&entry.file);
     let direct_file = direct_owned.as_ref();
-    let use_readahead = entry.is_hdd
-        && hdd_prio_mode().readahead_for(entry.soft_readahead)
-        && hdd_read_ahead_enabled()
-        && entry.cache_id != 0;
     let predictive_sequence = use_readahead
         && entry.stream_class == 2
         && camera_lookahead_m() >= 8.0
@@ -3375,6 +3401,9 @@ mod camera_velocity_streaming_tests {
         assert_eq!(stream_class_for_path(r"D:\game\x64\levels.rpf"), 2);
         assert_eq!(stream_class_for_path(r"D:\game\x64\collision\city.ybn"), 2);
         assert_eq!(stream_class_for_path(r"D:\game\x64\props.ttpf"), 1);
+        assert!(is_soft_readahead_path(r"D:\game\roads\main.ybn"));
+        assert!(is_soft_readahead_path(r"D:\game\buildings\downtown.ymap"));
+        assert!(!is_soft_readahead_path(r"D:\game\x64\audio.rpf"));
     }
 
     #[test]
