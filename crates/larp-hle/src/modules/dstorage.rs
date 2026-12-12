@@ -2788,9 +2788,9 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     })
 }
 
-/// Serve a raw HDD range from a previously predicted aligned SSD block.
-/// The key includes the archive identity, block offset and block length; a
-/// subrange can therefore hit even when the title's current request is smaller.
+/// Serve a file-backed source range from a previously predicted aligned SSD block.
+/// This is the compressed or raw source data, not the decoded destination; the
+/// key includes archive identity, block offset and length, so smaller subranges hit too.
 fn read_prefetched_raw_blocks(file: &store::FileId, offset: u64, out: &mut [u8]) -> bool {
     let block_bytes = hdd_read_ahead_block_bytes();
     if block_bytes == 0 || block_bytes > (256 << 10) || out.is_empty() {
@@ -2852,7 +2852,6 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         }
     }
     if entry.is_hdd
-        && request.options & (ZLIB | BCPACK) == 0
         && raw_hdd_cache_requested()
         && let Some(file_id) = entry.id.as_ref()
         && read_prefetched_raw_blocks(file_id, request.offset, out)
