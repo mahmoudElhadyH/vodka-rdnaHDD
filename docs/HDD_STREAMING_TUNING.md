@@ -15,8 +15,9 @@ The launcher detects a rotational HDD for the game volume and enables these opti
 
 - `LARP_DSTORAGE_PRIO_HDD=soft` (default): 512 KiB maximum HDD read chunks, priority-aware C-LOOK arbitration, and a 16-slot × 256 KiB RAM read-ahead window for small reads from `.ttpf` and `levels.rpf`. Soft workers run at below-normal thread priority.
 - `LARP_DSTORAGE_PRIO_HDD=full` (or `1`): enables the same chunked HDD arbitration plus 16-slot × 256 KiB RAM read-ahead for small reads from every HDD-backed file, not only `.ttpf` / `levels.rpf`. Full workers run at normal thread priority, request at least eight workers before the installed-RAM cap, and enable the raw SSD cache by default. The first two workers can service HDD misses; additional workers are reserved for memory, SSD, and indexed persistent-cache candidates. Cache-index presence is only a hint: the actual record is verified and an invalid entry can fall through to HDD. On a 16 GiB PC, VODKA's existing RAM cap still limits the automatic worker count to four.
-- `LARP_DSTORAGE_IO=direct`: attempt Windows unbuffered Direct I/O using per-worker overlapped handles. Reads are aligned to 4 KiB sectors; the runtime falls back to buffered reads per file if the drive or driver rejects the unbuffered request. Use `LARP_DSTORAGE_IO=buffered` to disable it.
+- Buffered I/O is the default on HDD, matching Hydra's conservative default. `LARP_DSTORAGE_IO=direct` explicitly attempts Windows unbuffered Direct I/O using per-worker overlapped handles. Reads are aligned to 4 KiB sectors; the runtime falls back to buffered reads per file if the drive or driver rejects the unbuffered request. Use `LARP_DSTORAGE_IO=buffered` to force the default path.
 - `LARP_DSTORAGE_RAW_CACHE=1`: allow small, file-backed, uncompressed HDD reads (up to 256 KiB) to use the existing persistent SSD store. Cache keys include the file identity, offset, sizes and transform bits; records are CRC-checked. The first miss still reads from HDD and is queued for background storage; later exact requests can be served from the SSD cache. Set this to `0` to disable raw caching.
+- Soft mode now applies Hydra-style admission control before starting non-urgent jobs: at most 2 concurrent non-urgent reads, a separate single-job cap for background-media class 0, and an 8 MiB budget per 50 ms window for normal assets and for background media independently. These can be tuned with `LARP_DSTORAGE_SOFT_BG_CONC` (1–8, default 2) and `LARP_DSTORAGE_SOFT_MB_PER_FRAME` (1–128 MiB, default 8). Urgent world/collision jobs are not throttled by these limits.
 
 The decoded BCPack cache and raw-read cache share the same store and its 20 GiB default cap. This is a maximum, not a preallocated file. The writer is background and bounded; cache misses remain on the normal read path.
 
@@ -25,7 +26,7 @@ The decoded BCPack cache and raw-read cache share the same store and its 20 GiB 
 ```powershell
 $env:LARP_CACHE_DIR = 'D:\VODKA-Cache'
 $env:LARP_DSTORAGE_CACHE_GB = '20'
-$env:LARP_DSTORAGE_IO = 'direct'
+$env:LARP_DSTORAGE_IO = 'buffered' # default; set to 'direct' only for testing
 $env:LARP_DSTORAGE_RAW_CACHE = '1'
 .\play.ps1 -Game 'E:\Games\MyGame'
 ```
@@ -37,7 +38,7 @@ Replace the paths with your actual SSD and game folders. When using `vodka-launc
 - The DirectStorage scheduler already has weighted request priorities, staging-buffer backpressure, bounded head-of-line bypass, and independent file handles per worker. Do not add a second competing scheduler around it.
 - On HDD-backed game drives, Soft uses a conservative two-worker default to limit competing random reads. Full leaves the worker count unset so the runtime can apply its RAM-aware policy; set `LARP_DSTORAGE_WORKERS` to override it. On SSD or unknown media, the upstream worker policy remains in place.
 - The persistent store caches decoded BCPack file requests; it is not a transparent full copy of the game and does not imply every HDD read is served from SSD.
-- Direct I/O and raw caching are enabled only for detected HDD game files. Direct I/O has a buffered fallback, while raw-cache entries are limited to exact small raw reads and CRC-checked. These paths still need cold/warm in-game validation on each drive and driver.
+- Direct I/O is opt-in and has a buffered fallback; raw-cache entries are limited to exact small raw reads and CRC-checked. These paths still need cold/warm in-game validation on each drive and driver.
 - Moving the cache to SSD can improve cache hits and shader/pipeline access, but first-time uncached reads still come from the HDD.
 - Verify improvements with repeatable cold-cache and warm-cache tests. Record HDD active time, read throughput, frame pacing, and time until world geometry appears.
 
