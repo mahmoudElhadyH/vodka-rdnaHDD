@@ -1903,7 +1903,8 @@ fn retried(error: &std::io::Error) {
 /// Whether a Direct I/O error means this volume/driver does not support
 /// the unbuffered request shape. Disable it for this open file and retry buffered.
 fn direct_io_unsupported(error: &std::io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(1 | 50 | 87 | 1784))
+    error.kind() == std::io::ErrorKind::InvalidInput
+        || matches!(error.raw_os_error(), Some(1 | 50 | 87 | 1784))
 }
 
 /// One positional read, retrying transient Windows resource failures and
@@ -2233,6 +2234,25 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn direct_io_layout_covers_unaligned_reads_without_overrunning_the_scratch_buffer() {
+        assert_eq!(direct_io_layout(0, 4096), Some((0, 4096, 0)));
+        assert_eq!(direct_io_layout(4096, 4096), Some((4096, 4096, 0)));
+        assert_eq!(direct_io_layout(123, 300), Some((0, 4096, 123)));
+        assert_eq!(direct_io_layout(4095, 8192), Some((0, 12288, 4095)));
+        assert_eq!(direct_io_layout(0, DIRECT_IO_MAX_READ), Some((0, DIRECT_IO_MAX_READ, 0)));
+        assert_eq!(direct_io_layout(1, DIRECT_IO_MAX_READ), None);
+        assert_eq!(direct_io_layout(u64::MAX, 1), None);
+    }
+
+    #[test]
+    fn direct_io_rejection_selects_the_buffered_fallback() {
+        assert!(direct_io_unsupported(&std::io::Error::from(std::io::ErrorKind::InvalidInput)));
+        assert!(direct_io_unsupported(&std::io::Error::from_raw_os_error(50)));
+        assert!(direct_io_unsupported(&std::io::Error::from_raw_os_error(87)));
+        assert!(!direct_io_unsupported(&std::io::Error::from_raw_os_error(1450)));
+    }
 
     #[test]
     fn reads_refused_for_want_of_a_resource_are_tried_again() {
