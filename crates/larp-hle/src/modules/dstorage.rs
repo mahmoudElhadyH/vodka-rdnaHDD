@@ -1629,7 +1629,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // the copy faults into the title's guarded-memory machinery correctly.
         let bounce = options & MEMORY_SOURCE == 0;
         let mut kept = None;
-        let result = stats::timed(Phase::Write, || {
+            stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if !bounce {
                     return read_into(request, out).map(|()| size);
@@ -1647,7 +1647,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         if let (Some(wanted), Some(kept)) = (raw_wanted, kept) {
             wanted.put(kept);
         }
-        return Ok(if result.is_ok() { Served::Plain } else { Served::Plain });
+        return Ok(Served::Plain);
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
@@ -1942,12 +1942,10 @@ fn read_file_once(
 /// Waits for one Windows overlapped read to complete before returning its buffer.
 fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE, ResetEvent,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE};
     use windows_sys::Win32::Storage::FileSystem::ReadFile;
     use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
-    use windows_sys::Win32::System::Threading::CreateEventW;
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent};
 
     struct Event(HANDLE);
     impl Drop for Event {
@@ -2020,7 +2018,7 @@ fn direct_io_layout(offset: u64, len: usize) -> Option<(u64, usize, usize)> {
 /// The caller uses a per-worker handle opened with OVERLAPPED | NO_BUFFERING.
 fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
     let Some((aligned_offset, aligned_len, prefix)) = direct_io_layout(offset, out.len()) else {
-        return file.seek_read(out, offset);
+        return Err(std::io::ErrorKind::InvalidInput.into());
     };
     if offset.is_multiple_of(DIRECT_IO_SECTOR as u64)
         && out.len().is_multiple_of(DIRECT_IO_SECTOR)
