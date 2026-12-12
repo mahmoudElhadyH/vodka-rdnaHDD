@@ -191,6 +191,18 @@ export interface LiveTelemetry {
   startedAt: number | null
   fps: number | null
   frameMs: number | null
+  hddReadMbps: number | null
+  hddReadMs: number | null
+  ramAheadHits: number | null
+  ssdCacheHits: number | null
+  ssdCacheMisses: number | null
+  predictiveReadMb: number | null
+  worldRequests: number | null
+  queueWaiting: number | null
+  queueRunning: number | null
+  cameraSpeed: number | null
+  cameraLookahead: number | null
+  cameraTarget: [number, number, number] | null
 }
 
 export interface Bindings {

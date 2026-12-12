@@ -182,7 +182,13 @@ let bindingsSaveTimer: number | undefined
 let capturingBind: { action: string; index: number | null } | null = null
 let lookKeysOpen = false
 
-let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
+let telemetry: LiveTelemetry = {
+  startedAt: null, fps: null, frameMs: null,
+  hddReadMbps: null, hddReadMs: null, ramAheadHits: null,
+  ssdCacheHits: null, ssdCacheMisses: null, predictiveReadMb: null,
+  worldRequests: null, queueWaiting: null, queueRunning: null,
+  cameraSpeed: null, cameraLookahead: null, cameraTarget: null,
+}
 let shaderStats: ShaderStats = { translated: null, total: null, cached: null, pipelines: null }
 let shaderPipelineSum = 0
 
@@ -592,7 +598,13 @@ function scheduleColorSave(): void {
  * ============================================================================ */
 
 function resetLiveMetrics(kind: ProcessKind): void {
-  telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
+  telemetry = {
+    startedAt: Date.now(), fps: null, frameMs: null,
+    hddReadMbps: null, hddReadMs: null, ramAheadHits: null,
+    ssdCacheHits: null, ssdCacheMisses: null, predictiveReadMb: null,
+    worldRequests: null, queueWaiting: null, queueRunning: null,
+    cameraSpeed: null, cameraLookahead: null, cameraTarget: null,
+  }
   if (kind === 'shaders') {
     shaderStats = { translated: null, total: null, cached: null, pipelines: null }
     shaderPipelineSum = 0
@@ -612,6 +624,26 @@ function ingestLogMetrics(line: LogLine): void {
       }
       updateHeroLiveReadout()
       updateTopbarLiveChip()
+    }
+
+    const streamMatch = text.match(
+      /VODKA_STREAM\\s+seconds=([\\d.]+)\\s+hdd_mbps=([\\d.]+)\\s+hdd_ms=([\\d.]+)\\s+hdd_ops=(\\d+)\\s+ram_hits=(\\d+)\\s+ram_hit_mb=([\\d.]+)\\s+ssd_hits=(\\d+)\\s+ssd_misses=(\\d+)\\s+prefetch_ops=(\\d+)\\s+prefetch_mb=([\\d.]+)\\s+world=(\\d+)\\s+normal=(\\d+)\\s+background=(\\d+)\\s+waiting=(\\d+)\\s+running=(\\d+)\\s+cam_speed=([\\d.]+)\\s+lookahead=([\\d.]+)\\s+target_x=(-?[\\d.]+)\\s+target_y=(-?[\\d.]+)\\s+target_z=(-?[\\d.]+)/,
+    )
+    if (streamMatch) {
+      const value = (index: number): number => Number.parseFloat(streamMatch[index])
+      telemetry.hddReadMbps = value(2)
+      telemetry.hddReadMs = value(3)
+      telemetry.ramAheadHits = value(5)
+      telemetry.ssdCacheHits = value(7)
+      telemetry.ssdCacheMisses = value(8)
+      telemetry.predictiveReadMb = value(10)
+      telemetry.worldRequests = value(11)
+      telemetry.queueWaiting = value(14)
+      telemetry.queueRunning = value(15)
+      telemetry.cameraSpeed = value(16)
+      telemetry.cameraLookahead = value(17)
+      telemetry.cameraTarget = [value(18), value(19), value(20)]
+      updateHeroLiveReadout()
     }
   }
 
@@ -978,6 +1010,16 @@ function updateHeroLiveReadout(): void {
   const elapsedEl = el('telemetry-elapsed')
   const fpsEl = el('telemetry-fps')
   const msEl = el('telemetry-ms')
+  const hddEl = el('telemetry-hdd-mbps')
+  const hddLatencyEl = el('telemetry-hdd-ms')
+  const ramAheadEl = el('telemetry-ram-hits')
+  const ssdCacheEl = el('telemetry-ssd-cache')
+  const predictiveEl = el('telemetry-prefetch')
+  const queueEl = el('telemetry-queue')
+  const worldEl = el('telemetry-world')
+  const cameraEl = el('telemetry-camera')
+  const streamPanel = el('stream-telemetry')
+  if (streamPanel) streamPanel.hidden = !show || telemetry.hddReadMbps == null
   if (elapsedEl) {
     elapsedEl.textContent = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
   }
@@ -987,6 +1029,23 @@ function updateHeroLiveReadout(): void {
   if (msEl) {
     msEl.innerHTML = telemetry.frameMs != null ? `${telemetry.frameMs.toFixed(1)}<small>ms</small>` : '—'
   }
+  if (hddEl) hddEl.innerHTML = telemetry.hddReadMbps != null ? `${telemetry.hddReadMbps.toFixed(1)}<small>MB/s</small>` : '—'
+  if (hddLatencyEl) hddLatencyEl.innerHTML = telemetry.hddReadMs != null ? `${telemetry.hddReadMs.toFixed(1)}<small>ms</small>` : '—'
+  if (ramAheadEl) ramAheadEl.textContent = telemetry.ramAheadHits?.toLocaleString() ?? '—'
+  if (ssdCacheEl) ssdCacheEl.textContent =
+    telemetry.ssdCacheHits != null && telemetry.ssdCacheMisses != null
+      ? `${telemetry.ssdCacheHits.toLocaleString()} / ${telemetry.ssdCacheMisses.toLocaleString()}`
+      : '—'
+  if (predictiveEl) predictiveEl.innerHTML = telemetry.predictiveReadMb != null ? `${telemetry.predictiveReadMb.toFixed(1)}<small>MB</small>` : '—'
+  if (queueEl) queueEl.textContent =
+    telemetry.queueWaiting != null && telemetry.queueRunning != null
+      ? `${telemetry.queueWaiting} / ${telemetry.queueRunning}`
+      : '—'
+  if (worldEl) worldEl.textContent = telemetry.worldRequests?.toLocaleString() ?? '—'
+  if (cameraEl) cameraEl.textContent =
+    telemetry.cameraSpeed != null && telemetry.cameraLookahead != null
+      ? `${telemetry.cameraSpeed.toFixed(1)} m/s · ${telemetry.cameraLookahead.toFixed(0)} m`
+      : '—'
 }
 
 function updateShaderDrawer(): void {
@@ -1292,6 +1351,16 @@ function renderPlay(): string {
           <span class="live-stat-label">Session</span>
           <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
         </div>
+      </section>
+      <section class="stream-panel" id="stream-telemetry" aria-label="Storage streaming telemetry" hidden>
+        <div class="stream-stat"><span class="live-stat-label">HDD read speed</span><span class="live-stat-val" id="telemetry-hdd-mbps">—</span></div>
+        <div class="stream-stat"><span class="live-stat-label">HDD read latency</span><span class="live-stat-val" id="telemetry-hdd-ms">—</span></div>
+        <div class="stream-stat"><span class="live-stat-label">RAM read-ahead hits</span><span class="live-stat-val" id="telemetry-ram-hits">—</span></div>
+        <div class="stream-stat"><span class="live-stat-label">SSD hits / misses</span><span class="live-stat-val" id="telemetry-ssd-cache">—</span></div>
+        <div class="stream-stat"><span class="live-stat-label">Predictive reads</span><span class="live-stat-val" id="telemetry-prefetch">—</span></div>
+        <div class="stream-stat"><span class="live-stat-label">Queue waiting / running</span><span class="live-stat-val" id="telemetry-queue">—</span></div>
+        <div class="stream-stat"><span class="live-stat-label">World requests</span><span class="live-stat-val" id="telemetry-world">—</span></div>
+        <div class="stream-stat"><span class="live-stat-label">Camera speed · look-ahead</span><span class="live-stat-val" id="telemetry-camera">—</span></div>
       </section>
         <div class="shader-drawer" id="shader-drawer" aria-label="Shader preparation" hidden>
           <div class="shader-drawer-top">
