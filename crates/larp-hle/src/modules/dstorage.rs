@@ -322,6 +322,30 @@ fn hdd_priority_enabled() -> bool {
     hdd_prio_mode().is_on()
 }
 
+/// Soft-mode limits for non-urgent DirectStorage work, matching Hydra's
+/// conservative HDD policy. Urgent world/collision requests are not throttled.
+fn soft_bg_concurrency() -> usize {
+    static CONCURRENCY: OnceLock<usize> = OnceLock::new();
+    *CONCURRENCY.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_SOFT_BG_CONC")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map_or(2, |value| value.clamp(1, 8))
+    })
+}
+
+fn soft_bg_bytes_per_window() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_SOFT_MB_PER_FRAME")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map_or(8 << 20, |mb| mb.clamp(1, 128) << 20)
+    })
+}
+
+const SOFT_BG_WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Camera-velocity-aware streaming scheduling. Automatically follows the HDD mode
 /// unless explicitly overridden with LARP_CAMERA_VELOCITY_PREFETCH=0|1.
 pub fn camera_velocity_prefetch_enabled() -> bool {
@@ -492,10 +516,12 @@ fn is_soft_readahead_path(path: &str) -> bool {
     file.ends_with(".ttpf") || file == "levels.rpf"
 }
 
+/// Direct I/O is opt-in: ordinary buffered handles remain the default on HDD,
+/// matching Hydra's default and avoiding unnecessary NO_BUFFERING constraints.
 fn direct_io_requested() -> bool {
-    !matches!(
-        std::env::var("LARP_DSTORAGE_IO").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "buffered" | "none")
+    matches!(
+        std::env::var("LARP_DSTORAGE_IO").ok().map(|value| value.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes" | "direct")
     )
 }
 
@@ -1026,6 +1052,14 @@ struct Lanes {
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
+    /// Running non-urgent reads admitted by the Soft HDD policy.
+    soft_bg_running: usize,
+    /// Running background-media reads (effective class 0), capped at one.
+    soft_c0_running: usize,
+    /// Rolling 50 ms byte budgets for normal assets and background media.
+    soft_bg_window_start: Instant,
+    soft_bg_window_bytes: u64,
+    soft_c0_window_bytes: u64,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -1068,6 +1102,10 @@ struct Job {
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
+    /// Whether this job occupies a Soft-mode non-urgent concurrency slot.
+    soft_bg_accounted: bool,
+    /// Whether this job occupies the single background-media slot.
+    soft_c0_accounted: bool,
     staging: u64,
     queued: Stamp,
 }
@@ -1135,6 +1173,11 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: STAGING,
                     starved: false,
                     blocked: None,
+                    soft_bg_running: 0,
+                    soft_c0_running: 0,
+                    soft_bg_window_start: Instant::now(),
+                    soft_bg_window_bytes: 0,
+                    soft_c0_window_bytes: 0,
                     clock: [0; 4],
                     now: 0,
                     lane_now: [0; 4],
@@ -1235,7 +1278,19 @@ fn work(scheduler: &'static Scheduler, mode: HddPrioMode, allow_hdd_miss: bool) 
             lanes.start()
         };
         let Some(mut job) = next else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            let retry_after = if mode == HddPrioMode::Soft {
+                lanes.soft_budget_wait()
+            } else {
+                None
+            };
+            lanes = match retry_after {
+                Some(wait) => scheduler
+                    .work
+                    .wait_timeout(lanes, wait)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0,
+                None => scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner()),
+            };
             continue;
         };
         drop(lanes);
@@ -1284,11 +1339,20 @@ impl Lanes {
     /// until in-flight staging drains enough for the blocked winner (or
     /// `staged == 0` for oversized requests).
     fn start(&mut self) -> Option<Job> {
+        let soft_mode = hdd_prio_mode() == HddPrioMode::Soft;
+        if soft_mode
+            && Instant::now().saturating_duration_since(self.soft_bg_window_start) >= SOFT_BG_WINDOW
+        {
+            self.soft_bg_window_start = Instant::now();
+            self.soft_bg_window_bytes = 0;
+            self.soft_c0_window_bytes = 0;
+        }
+
         if let Some(blocked) = self.blocked {
             let still_front = self
                 .lanes
                 .get(&blocked.lane)
-                .and_then(|l| l.reads.front())
+                .and_then(|lane| lane.reads.front())
                 .is_some_and(|(seq, ..)| *seq == blocked.seq);
             if !still_front {
                 self.blocked = None;
@@ -1316,27 +1380,58 @@ impl Lanes {
             ((clock[class], class, lane.clock, seq), class)
         };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+        let soft_allowed = |class: usize, size: u64| {
+            if !soft_mode || class >= 2 {
+                return true;
+            }
+            if self.soft_bg_running >= soft_bg_concurrency() || (class == 0 && self.soft_c0_running >= 1) {
+                return false;
+            }
+            let used = if class == 0 { self.soft_c0_window_bytes } else { self.soft_bg_window_bytes };
+            used == 0 || used.saturating_add(size) <= soft_bg_bytes_per_window()
+        };
 
-        let (_, winner_id, winner_seq, winner_staging, winner_class) = self
+        let (_, winner_id, winner_seq, winner_staging, winner_class, winner_size) = self
             .lanes
             .iter()
             .filter_map(|(&id, lane)| {
                 let (seq, request, _, _) = lane.reads.front()?;
                 let (priority_key, class) = key(lane, *seq, request);
-                Some((priority_key, id, *seq, staging_bytes(request), class))
+                let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+                Some((priority_key, id, *seq, staging_bytes(request), class, size))
             })
             .min_by_key(|candidate| candidate.0)?;
 
-        let (id, class) = if fits(winner_staging) {
-            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
+        let winner_soft_blocked = !soft_allowed(winner_class, winner_size);
+        let (id, class) = if winner_soft_blocked {
+            // Soft-mode admission happens before staging is consumed. Other lanes,
+            // especially urgent world/collision reads, remain eligible to run.
+            let Some((_, bypass_id, bypass_class)) = self
+                .lanes
+                .iter()
+                .filter_map(|(&id, lane)| {
+                    let (seq, request, _, _) = lane.reads.front()?;
+                    let (priority_key, class) = key(lane, *seq, request);
+                    let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+                    (fits(staging_bytes(request)) && soft_allowed(class, size))
+                        .then_some((priority_key, id, class))
+                })
+                .min_by_key(|candidate| candidate.0)
+            else {
+                self.starved = true;
+                return None;
+            };
+            (bypass_id, bypass_class)
+        } else if fits(winner_staging) {
+            if self.blocked.is_some_and(|blocked| blocked.seq == winner_seq) {
                 self.blocked = None;
             }
             (winner_id, winner_class)
         } else {
             // Preserve accumulated bypasses if another blocked leader takes
             // over while staged bytes are nonzero so alternating leaders cannot starve.
-            let bypasses = self.blocked.map_or(0, |b| b.bypasses);
-            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
+            let bypasses = self.blocked.map_or(0, |blocked| blocked.bypasses);
+            if self.blocked.is_none_or(|blocked| blocked.seq != winner_seq) {
                 self.blocked = Some(BlockedWinner {
                     lane: winner_id,
                     seq: winner_seq,
@@ -1354,7 +1449,9 @@ impl Lanes {
                 .filter_map(|(&id, lane)| {
                     let (seq, request, _, _) = lane.reads.front()?;
                     let (priority_key, class) = key(lane, *seq, request);
-                    fits(staging_bytes(request)).then_some((priority_key, id, class))
+                    let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+                    (fits(staging_bytes(request)) && soft_allowed(class, size))
+                        .then_some((priority_key, id, class))
                 })
                 .min_by_key(|candidate| candidate.0)
             else {
@@ -1374,6 +1471,17 @@ impl Lanes {
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        let soft_bg_accounted = soft_mode && class < 2;
+        let soft_c0_accounted = soft_bg_accounted && class == 0;
+        if soft_bg_accounted {
+            self.soft_bg_running += 1;
+            if soft_c0_accounted {
+                self.soft_c0_running += 1;
+                self.soft_c0_window_bytes = self.soft_c0_window_bytes.saturating_add(size);
+            } else {
+                self.soft_bg_window_bytes = self.soft_bg_window_bytes.saturating_add(size);
+            }
+        }
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
@@ -1384,6 +1492,8 @@ impl Lanes {
             class: class.min(2) as u8,
             request,
             into,
+            soft_bg_accounted,
+            soft_c0_accounted,
             staging,
             queued,
         })
@@ -1449,9 +1559,52 @@ impl Lanes {
             class: class.min(2) as u8,
             request,
             into,
+            soft_bg_accounted: false,
+            soft_c0_accounted: false,
             staging,
             queued,
         })
+    }
+
+    /// If queued non-urgent work is blocked only by its 50 ms byte budget,
+    /// wake workers when the window rolls over. Concurrency limits wake on finish.
+    fn soft_budget_wait(&self) -> Option<std::time::Duration> {
+        if hdd_prio_mode() != HddPrioMode::Soft
+            || self.soft_bg_running >= soft_bg_concurrency()
+        {
+            return None;
+        }
+        let camera_prefetch_on = camera_velocity_prefetch_enabled();
+        let camera_speed = if camera_prefetch_on { camera_speed_mps() } else { 0.0 };
+        let camera_lookahead = if camera_prefetch_on { camera_lookahead_m() } else { 0.0 };
+        let pending: usize = self
+            .lanes
+            .values()
+            .map(|lane| lane.unsubmitted.len() + lane.reads.len() + lane.running.len())
+            .sum();
+        let cap = soft_bg_bytes_per_window();
+        let blocked_by_window = self.lanes.values().any(|lane| {
+            let Some((_, request, _, _)) = lane.reads.front() else { return false };
+            let class = if camera_prefetch_on {
+                effective_request_class(lane.class, request.stream_class, camera_speed, camera_lookahead, pending)
+            } else {
+                lane.class
+            };
+            if class >= 2 || (class == 0 && self.soft_c0_running >= 1) {
+                return false;
+            }
+            let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+            let used = if class == 0 { self.soft_c0_window_bytes } else { self.soft_bg_window_bytes };
+            used > 0 && used.saturating_add(size) > cap
+        });
+        if !blocked_by_window {
+            return None;
+        }
+        Some(
+            SOFT_BG_WINDOW
+                .saturating_sub(Instant::now().saturating_duration_since(self.soft_bg_window_start))
+                .max(std::time::Duration::from_millis(1)),
+        )
     }
 
     fn release_staging(&mut self, job: &mut Job) {
@@ -1460,6 +1613,12 @@ impl Lanes {
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        if job.soft_bg_accounted {
+            self.soft_bg_running = self.soft_bg_running.saturating_sub(1);
+        }
+        if job.soft_c0_accounted {
+            self.soft_c0_running = self.soft_c0_running.saturating_sub(1);
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -2679,6 +2838,11 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
+            soft_bg_running: 0,
+            soft_c0_running: 0,
+            soft_bg_window_start: Instant::now(),
+            soft_bg_window_bytes: 0,
+            soft_c0_window_bytes: 0,
             clock: [0; 4],
             now: 0,
             lane_now: [0; 4],
