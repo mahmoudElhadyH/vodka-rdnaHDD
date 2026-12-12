@@ -367,9 +367,19 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
         .env("LARP_CACHE_DIR", &paths.cache_dir);
-    if kind == Kind::Play && std::env::var_os("LARP_DSTORAGE_WORKERS").is_none() {
-        if let Some(workers) = automatic_dstorage_workers(rotational_game_drive(&paths.game_dir), false) {
-            child.env("LARP_DSTORAGE_WORKERS", workers);
+    if kind == Kind::Play {
+        let rotational = rotational_game_drive(&paths.game_dir);
+        if rotational == Some(true) {
+            // Activate Hydra Soft HDD streaming even when the user overrides
+            // the worker count from PowerShell or another launcher environment.
+            if std::env::var_os("LARP_DSTORAGE_PRIO_HDD").is_none() {
+                child.env("LARP_DSTORAGE_PRIO_HDD", "soft");
+            }
+            if std::env::var_os("LARP_DSTORAGE_WORKERS").is_none() {
+                if let Some(workers) = automatic_dstorage_workers(rotational, false) {
+                    child.env("LARP_DSTORAGE_WORKERS", workers);
+                }
+            }
         }
     }
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
