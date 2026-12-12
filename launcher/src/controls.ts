@@ -355,7 +355,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dstorageCameraPrefetch',
     label: 'Camera Velocity Scheduling',
-    description: 'Estimate camera speed and look-ahead, then demote background media while moving quickly or when the queue is backed up. This prioritizes requests already submitted by the game; it does not invent future asset reads.',
+    description: 'Track camera direction and speed, prioritize submitted world/road/collision reads, and prefetch one verified sequential block ahead from the same archive. Future world coordinates are not guessed.',
     control: 'toggle',
   },
   {
