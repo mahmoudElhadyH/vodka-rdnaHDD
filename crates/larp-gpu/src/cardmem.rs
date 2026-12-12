@@ -231,6 +231,12 @@ fn stream_prefetch_tier_from_sample(
 /// Whether predictive texture-distance expansion is safe this frame.
 /// The caller supplies the title's live streaming-pool counters; host RAM
 /// and adapter memory are sampled here. A missing reading disables expansion.
+static STREAM_PREFETCH_CACHE_FRAME: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+static STREAM_PREFETCH_CACHE_TIER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static STREAM_PREFETCH_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn predictive_prefetch_memory_tier(
     stream_used: u64,
     stream_budget: u64,
@@ -238,11 +244,17 @@ pub fn predictive_prefetch_memory_tier(
     min_free_ram_mb: u64,
     min_free_vram_mb: u64,
 ) -> u8 {
-    static LAST: Mutex<(u64, u8)> = Mutex::new((u64::MAX, 0));
     let frame = crate::frame::current();
-    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if last.0 == frame {
-        return last.1;
+    if STREAM_PREFETCH_CACHE_FRAME.load(Relaxed) == frame {
+        return STREAM_PREFETCH_CACHE_TIER.load(Relaxed) as u8;
+    }
+
+    // Slow path only once per frame; every later texture request reads atomics.
+    let _refresh = STREAM_PREFETCH_CACHE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if STREAM_PREFETCH_CACHE_FRAME.load(Relaxed) == frame {
+        return STREAM_PREFETCH_CACHE_TIER.load(Relaxed) as u8;
     }
 
     let tier = if let Some(card) = figures() {
@@ -267,7 +279,8 @@ pub fn predictive_prefetch_memory_tier(
     } else {
         0
     };
-    *last = (frame, tier);
+    STREAM_PREFETCH_CACHE_TIER.store(u64::from(tier), Relaxed);
+    STREAM_PREFETCH_CACHE_FRAME.store(frame, std::sync::atomic::Ordering::Release);
     tier
 }
 
