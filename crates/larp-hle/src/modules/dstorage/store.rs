@@ -59,7 +59,7 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
-const DEFAULT_CAP_GB: u64 = 256;
+const DEFAULT_CAP_GB: u64 = 20;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are merged with their record header into one write.
@@ -896,7 +896,8 @@ mod tests {
 
     #[test]
     fn cap_parsing_saturates_without_overflow() {
-        assert_eq!(parse_cap_bytes(None), DEFAULT_CAP_GB << 30);
+        assert_eq!(DEFAULT_CAP_GB, 20);
+        assert_eq!(parse_cap_bytes(None), 20 << 30);
         assert_eq!(parse_cap_bytes(Some("0")), 0);
         assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
         assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);

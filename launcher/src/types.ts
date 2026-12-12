@@ -45,6 +45,7 @@ export interface LaunchOptions {
   rt: string
   mipBias: number | null
   subrenderWorkers: number
+  titleAffinity: string
   lazyPipelines: boolean
   perfOverlay: boolean
   hidePipelineBanner: boolean
