@@ -702,7 +702,9 @@ const HDD_READAHEAD_ALIGN_MASK: u64 = !4095u64;
 #[inline]
 fn hdd_chunk_len(remaining: usize, direct_io: bool) -> usize {
     let configured = hdd_preempt_chunk_bytes();
-    let cap = if direct_io { configured.min(DIRECT_IO_MAX_READ) } else { configured };
+    // Leave one sector of headroom for an unaligned 4 KiB Direct I/O read.
+    let direct_cap = DIRECT_IO_MAX_READ.saturating_sub(DIRECT_IO_SECTOR);
+    let cap = if direct_io { configured.min(direct_cap) } else { configured };
     remaining.min(cap)
 }
 
@@ -3130,6 +3132,15 @@ mod queue_tests {
 #[cfg(test)]
 mod camera_velocity_streaming_tests {
     use super::*;
+
+    #[test]
+    fn hdd_chunk_size_respects_direct_io_alignment_limit() {
+        assert_eq!(hdd_chunk_len(4 << 20, false), hdd_preempt_chunk_bytes());
+        let configured = hdd_preempt_chunk_bytes();
+        assert!(hdd_chunk_len(4 << 20, true) <= DIRECT_IO_MAX_READ - DIRECT_IO_SECTOR);
+        assert_eq!(hdd_chunk_len(1024, true), 1024);
+        assert_eq!(configured >= 64 * 1024, true);
+    }
 
     #[test]
     fn classifies_gameplay_and_background_archives() {
