@@ -197,14 +197,38 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
+    /// t min <= t max is compared on the endpoints' bits (as ordered integers, -0 taken as +0),
+    /// so the guard agrees with the range the host traces even where the GPU's float compare
+    /// flushes subnormals to zero (SousaTrashBin/larp 188da6b, larp #4550).
     fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
         let c = self.cur;
-        let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
+        let lo = self.order_key(tmin);
+        let hi = self.order_key(tmax);
+        let in_order = self.s.m.cmp(c, pred::SLE, lo, hi);
+        let ordered = self.s.m.cmp(c, pred::ORD, tmin, tmax);
+        let mut valid = self.s.m.bin(c, Bin::And, ordered, in_order);
         for &v in origin.iter().chain(&direction) {
             let ordered = self.s.m.cmp(c, pred::ORD, v, v);
             valid = self.s.m.bin(c, Bin::And, valid, ordered);
         }
         valid
+    }
+
+    /// `v`'s bits as an i32 that orders as the float does (in `self.cur`): -0 becomes +0, a
+    /// negative value's magnitude bits are flipped so it sorts below every positive one.
+    fn order_key(&mut self, v: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let bits = self.s.m.cast(c, Cast::Bitcast, v, i32t);
+        let neg_zero = self.s.m.i32((-0.0_f32).to_bits());
+        let zero = self.s.m.i32(0);
+        let is_neg_zero = self.s.m.cmp(c, pred::EQ, bits, neg_zero);
+        let bits = self.s.m.select(c, is_neg_zero, zero, bits);
+        let k31 = self.s.m.i32(31);
+        let sign = self.s.m.bin(c, Bin::AShr, bits, k31);
+        let low = self.s.m.i32(0x7fff_ffff);
+        let flip = self.s.m.bin(c, Bin::And, sign, low);
+        self.s.m.bin(c, Bin::Xor, bits, flip)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
