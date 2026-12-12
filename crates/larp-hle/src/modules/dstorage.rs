@@ -537,7 +537,6 @@ fn stream_class_for_path(path: &str) -> u8 {
     let background = file == "audio.rpf"
         || (file.starts_with("sfx") && file.ends_with(".rpf"))
         || file == "movies.rpf"
-        || file.starts_with("anim")
         || file.starts_with("cutscene")
         || file.starts_with("speech")
         || file.starts_with("radio");
@@ -599,16 +598,25 @@ fn effective_request_class(
 fn is_soft_readahead_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let file = lower.rsplit(['\\', '/']).next().unwrap_or("");
-    file.ends_with(".ttpf")
-        || file == "levels.rpf"
-        || file.ends_with(".ybn")
-        || file.ends_with(".ybd")
-        || file.ends_with(".ynv")
-        || file.ends_with(".ynd")
-        || file.ends_with(".ymap")
-        || file.ends_with(".ytyp")
+    let media = file == "audio.rpf"
+        || file == "movies.rpf"
+        || (file.starts_with("sfx") && file.ends_with(".rpf"))
+        || file.starts_with("speech")
+        || file.starts_with("radio")
+        || file.starts_with("cutscene");
+    if media {
+        return false;
+    }
+
+    file.ends_with(".rpf")
+        || file.ends_with(".ttpf")
+        || [".ymap", ".ytyp", ".ydr", ".ytd", ".yft", ".ycd", ".ypt", ".ymt", ".yld", ".ybn", ".ybd", ".ynv", ".ynd"]
+            .iter()
+            .any(|extension| file.ends_with(extension))
         || ["\\collision\\", "/collision/", "\\bounds\\", "/bounds/", "\\physics\\", "/physics/",
-            "\\navmesh\\", "/navmesh/", "\\roads\\", "/roads/", "\\buildings\\", "/buildings/"]
+            "\\navmesh\\", "/navmesh/", "\\roads\\", "/roads/", "\\buildings\\", "/buildings/",
+            "\\models\\", "/models/", "\\textures\\", "/textures/", "\\vehicles\\", "/vehicles/",
+            "\\props\\", "/props/", "\\vegetation\\", "/vegetation/"]
             .iter()
             .any(|part| lower.contains(part))
 }
@@ -2863,7 +2871,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let file = owned.as_ref().unwrap_or(&entry.file);
     let direct_file = direct_owned.as_ref();
     let predictive_sequence = use_readahead
-        && entry.stream_class == 2
+        && entry.stream_class > 0
         && camera_lookahead_m() >= 8.0
         && hdd_read_ahead().lock().unwrap_or_else(|e| e.into_inner())
             .observe_sequential(entry.cache_id, request.offset, out.len());
@@ -3406,10 +3414,17 @@ mod camera_velocity_streaming_tests {
         assert_eq!(stream_class_for_path(r"D:\game\x64\collision\city.ybn"), 2);
         assert_eq!(stream_class_for_path(r"D:\game\buildings\downtown.ymap"), 2);
         assert_eq!(stream_class_for_path(r"D:\game\buildings\downtown.ydr"), 2);
+        assert_eq!(stream_class_for_path(r"D:\game\x64\models\car.yft"), 1);
+        assert_eq!(stream_class_for_path(r"D:\game\x64\textures\city.ytd"), 1);
+        assert_eq!(stream_class_for_path(r"D:\game\x64\anim\ped.ycd"), 1);
         assert_eq!(stream_class_for_path(r"D:\game\x64\props.ttpf"), 1);
         assert!(is_soft_readahead_path(r"D:\game\roads\main.ybn"));
         assert!(is_soft_readahead_path(r"D:\game\buildings\downtown.ymap"));
+        assert!(is_soft_readahead_path(r"D:\game\x64\models.rpf"));
+        assert!(is_soft_readahead_path(r"D:\game\x64\textures\city.ytd"));
+        assert!(is_soft_readahead_path(r"D:\game\x64\anim\ped.ycd"));
         assert!(!is_soft_readahead_path(r"D:\game\x64\audio.rpf"));
+        assert!(!is_soft_readahead_path(r"D:\game\x64\sfx.rpf"));
     }
 
     #[test]
