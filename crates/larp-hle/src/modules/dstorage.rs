@@ -836,6 +836,8 @@ const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
+/// Maximum queued requests a Full-mode fast worker scans per lane.
+const FAST_SCAN_WINDOW: usize = 64;
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -998,9 +1000,12 @@ fn scheduler() -> Option<&'static Scheduler> {
             );
         let started = (0..workers)
             .filter(|i| {
+                // Full reserves the first two threads for HDD misses; additional
+                // workers drain memory, SSD and indexed persistent-cache hits.
+                let allow_hdd_miss = mode != HddPrioMode::Full || *i < 2;
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(move || work(scheduler, mode))
+                    .spawn(move || work(scheduler, mode, allow_hdd_miss))
                     .is_ok()
             })
             .count();
@@ -1037,7 +1042,7 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler, mode: HddPrioMode) {
+fn work(scheduler: &'static Scheduler, mode: HddPrioMode, allow_hdd_miss: bool) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
     // Full runs at NORMAL to keep streaming responsive; Soft stays BELOW_NORMAL
@@ -1056,7 +1061,12 @@ fn work(scheduler: &'static Scheduler, mode: HddPrioMode) {
     }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let next = if mode == HddPrioMode::Full && !allow_hdd_miss {
+            lanes.start_fast()
+        } else {
+            lanes.start()
+        };
+        let Some(mut job) = next else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -1175,6 +1185,59 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let staging = staging_bytes(&request);
+        lane.running.insert(seq, request.address_destination());
+        self.staged += staging;
+        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        self.now = self.clock[class];
+        self.clock[class] += size * COST[class];
+        self.lane_now[class] = lane.clock;
+        lane.clock += size;
+        Some(Job {
+            lane: id,
+            seq,
+            class: class.min(2) as u8,
+            request,
+            into,
+            staging,
+            queued,
+        })
+    }
+
+    /// Full-mode fast workers take memory/SSD requests and verified-index
+    /// cache candidates, but leave uncached HDD reads to the two I/O workers.
+    fn start_fast(&mut self) -> Option<Job> {
+        let staged = self.staged;
+        let staging_limit = self.staging;
+        let mut winner: Option<((u64, usize, u64, u64), u64, usize)> = None;
+
+        for (&id, lane) in &self.lanes {
+            for (index, (seq, request, _, _)) in lane.reads.iter().take(FAST_SCAN_WINDOW).enumerate() {
+                if !request_is_fast_no_hdd(request) {
+                    continue;
+                }
+                let need = staging_bytes(request);
+                if staged > 0 && staged.saturating_add(need) > staging_limit {
+                    continue;
+                }
+                let key = (self.clock[lane.class], lane.class, lane.clock, *seq);
+                if winner.as_ref().is_none_or(|(best, _, _)| key < *best) {
+                    winner = Some((key, id, index));
+                }
+                // Keep FIFO order within each queue once an eligible entry is found.
+                break;
+            }
+        }
+
+        let Some((_, id, index)) = winner else {
+            if self.lanes.values().any(|lane| !lane.reads.is_empty()) {
+                self.starved = true;
+            }
+            return None;
+        };
+        let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
+        let (seq, request, queued, into) = lane.reads.remove(index)?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -1757,6 +1820,24 @@ fn file_is_hdd(request: &Request) -> bool {
     }
     // SAFETY: a file object created by open_file; requests hold a reference until completion.
     unsafe { &*request.source.cast::<Instance<File>>() }.state.is_hdd
+}
+
+/// A fast-worker hint: true when running the request should not need an HDD
+/// miss. Indexed cache entries are only hints; the real cache read validates
+/// the record and can still fall through to the normal HDD path if it is bad.
+fn request_is_fast_no_hdd(request: &Request) -> bool {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return true;
+    }
+    let Some(file) = request.file_source() else {
+        return true;
+    };
+    // SAFETY: queued requests hold a reference to the opened file object.
+    let file = unsafe { &*file }.state;
+    if !file.is_hdd {
+        return true;
+    }
+    store::wanted(request, file.id.as_ref(), true).is_some_and(|wanted| wanted.is_indexed())
 }
 
 /// The store's name for a request's file (none for a memory source).
