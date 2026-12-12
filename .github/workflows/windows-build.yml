@@ -54,8 +54,31 @@ jobs:
           }
           Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
           $compiler = Get-ChildItem -LiteralPath $destination -Filter dxc.exe -Recurse -File |
+              Where-Object { $_.FullName -match '[\\\\/]bin[\\\\/]x64[\\\\/]dxc\\.exe
+          "DXC=$($compiler.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $compiler.FullName -help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "DXC failed to start: $($compiler.FullName)" }
+
+      - name: Cache Rust build output
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-x64-hydra
+
+      - name: Build and package portable release
+        shell: pwsh
+        run: .\scripts\build-release.ps1 -SkipInstaller
+
+      - name: Upload portable release
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-rdna-win64
+          if-no-files-found: error
+          path: |
+            dist/vodka-rdna-win64.zip
+            dist/SHA256SUMS.txt
+ } |
               Select-Object -First 1
-          if (-not $compiler) { throw 'The verified DXC archive did not contain dxc.exe.' }
+          if (-not $compiler) { throw 'The verified DXC archive did not contain bin/x64/dxc.exe.' }
           "DXC=$($compiler.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           & $compiler.FullName -help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "DXC failed to start: $($compiler.FullName)" }
