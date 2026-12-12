@@ -203,6 +203,11 @@ if ($SkipBuild) {
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = $null
+        # Clear the fat-LTO profile overrides used for vodka.exe. Cargo treats an
+        # empty CARGO_PROFILE_RELEASE_CODEGEN_UNITS as invalid instead of using
+        # the launcher's own profile defaults.
+        CARGO_PROFILE_RELEASE_LTO = $null
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $null
         CARGO_TARGET_DIR = $launcherTargetDir
         VODKA_BUILD_ID = $buildId
     } { cargo build --release --locked }
