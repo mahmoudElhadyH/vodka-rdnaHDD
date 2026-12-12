@@ -14,7 +14,7 @@ export type Language =
   | 'ko'
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'storage' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
@@ -60,6 +60,18 @@ export interface LaunchOptions {
   dsLightbar: string
   dsHaptics: boolean
   dstorageCacheGb: number | null
+  dstorageHddMode: string
+  dstorageWorkers: number | null
+  dstorageIo: string
+  dstorageRawCache: boolean
+  dstorageReadahead: boolean
+  dstorageReadaheadSlots: number
+  dstorageReadaheadKb: number
+  dstorageChunkKb: number
+  dstorageCameraPrefetch: boolean
+  dstorageWorldPriority: boolean
+  dstorageSoftBgConc: number
+  dstorageSoftMbPerFrame: number
   useMfgUnlocker: boolean
   mfgUnlocker: string
 }
