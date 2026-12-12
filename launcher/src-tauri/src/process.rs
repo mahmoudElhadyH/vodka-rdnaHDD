@@ -338,13 +338,6 @@ fn rotational_game_drive(game_dir: &Path) -> Option<bool> {
     found
 }
 
-/// Limit concurrent reads on rotational media to reduce competing random I/O.
-/// The value is only a conservative default; users can override it with
-/// LARP_DSTORAGE_WORKERS. SSD and unknown media retain upstream auto-tuning.
-fn automatic_dstorage_workers(is_hdd: Option<bool>, has_user_override: bool) -> Option<&'static str> {
-    (!has_user_override && is_hdd == Some(true)).then_some("2")
-}
-
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
@@ -1465,6 +1458,18 @@ mod tests {
         launch.mip_bias = Some(-0.5);
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
+        launch.dstorage_hdd_mode = "soft".into();
+        launch.dstorage_workers = Some(6);
+        launch.dstorage_io = "direct".into();
+        launch.dstorage_raw_cache = false;
+        launch.dstorage_readahead = false;
+        launch.dstorage_readahead_slots = 8;
+        launch.dstorage_readahead_kb = 128;
+        launch.dstorage_chunk_kb = 1024;
+        launch.dstorage_camera_prefetch = false;
+        launch.dstorage_world_priority = false;
+        launch.dstorage_soft_bg_conc = 3;
+        launch.dstorage_soft_mb_per_frame = 16;
         fs::create_dir_all(root.join("shader-replace")).unwrap();
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
@@ -1473,20 +1478,43 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_KEPT_MIPS_MB", "LARP_DSTORAGE_CACHE_GB"] {
+        for key in [
+            "LARP_RESOLUTION",
+            "LARP_NO_TEARING",
+            "LARP_MIP_BIAS",
+            "LARP_KEPT_MIPS_MB",
+            "LARP_DSTORAGE_CACHE_GB",
+            "LARP_DSTORAGE_PRIO_HDD",
+            "LARP_DSTORAGE_WORKERS",
+            "LARP_DSTORAGE_IO",
+            "LARP_DSTORAGE_RAW_CACHE",
+            "LARP_DSTORAGE_READAHEAD",
+            "LARP_DSTORAGE_READAHEAD_SLOTS",
+            "LARP_DSTORAGE_READAHEAD_KB",
+            "LARP_DSTORAGE_CHUNK_KB",
+            "LARP_DSTORAGE_WORLD_PRIORITY",
+            "LARP_DSTORAGE_SOFT_BG_CONC",
+            "LARP_DSTORAGE_SOFT_MB_PER_FRAME",
+            "LARP_CAMERA_VELOCITY_PREFETCH",
+        ] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
+        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_PRIO_HDD")], Some(std::ffi::OsStr::new("soft")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_WORKERS")], Some(std::ffi::OsStr::new("6")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_IO")], Some(std::ffi::OsStr::new("direct")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_RAW_CACHE")], Some(std::ffi::OsStr::new("0")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_READAHEAD")], Some(std::ffi::OsStr::new("0")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_READAHEAD_SLOTS")], Some(std::ffi::OsStr::new("8")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_READAHEAD_KB")], Some(std::ffi::OsStr::new("128")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_CHUNK_KB")], Some(std::ffi::OsStr::new("1024")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_WORLD_PRIORITY")], Some(std::ffi::OsStr::new("0")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_CAMERA_VELOCITY_PREFETCH")], Some(std::ffi::OsStr::new("0")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_SOFT_BG_CONC")], Some(std::ffi::OsStr::new("3")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_SOFT_MB_PER_FRAME")], Some(std::ffi::OsStr::new("16")));
         for key in &set {
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
         }
-    }
-
-    #[test]
-    fn rotational_media_gets_a_conservative_worker_cap_only_without_override() {
-        assert_eq!(automatic_dstorage_workers(Some(true), false), Some("2"));
-        assert_eq!(automatic_dstorage_workers(Some(false), false), None);
-        assert_eq!(automatic_dstorage_workers(None, false), None);
-        assert_eq!(automatic_dstorage_workers(Some(true), true), None);
     }
 
     #[test]
