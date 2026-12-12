@@ -481,7 +481,7 @@ fn effective_request_class(
     match stream_class {
         Some(0) if speed_mps >= 10.0 || lookahead_m >= 4.0 || pending > 64 => 0,
         Some(0 | 1) => 1,
-        Some(2) => 2,
+        Some(2) => 3,
         _ => lane_class.min(3),
     }
 }
@@ -2891,7 +2891,7 @@ mod camera_velocity_streaming_tests {
         assert_eq!(effective_request_class(3, Some(0), 0.0, 0.0, 10), 1);
         assert_eq!(effective_request_class(3, Some(0), 12.0, 8.0, 10), 0);
         assert_eq!(effective_request_class(3, Some(0), 0.0, 0.0, 65), 0);
-        assert_eq!(effective_request_class(3, Some(2), 20.0, 24.0, 100), 2);
+        assert_eq!(effective_request_class(3, Some(2), 20.0, 24.0, 100), 3);
         assert_eq!(effective_request_class(3, None, 20.0, 24.0, 100), 3);
     }
 
