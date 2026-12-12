@@ -245,7 +245,7 @@ pub fn predictive_prefetch_memory_tier(
     min_free_vram_mb: u64,
 ) -> u8 {
     let frame = crate::frame::current();
-    if STREAM_PREFETCH_CACHE_FRAME.load(Relaxed) == frame {
+    if STREAM_PREFETCH_CACHE_FRAME.load(std::sync::atomic::Ordering::Acquire) == frame {
         return STREAM_PREFETCH_CACHE_TIER.load(Relaxed) as u8;
     }
 
@@ -253,7 +253,7 @@ pub fn predictive_prefetch_memory_tier(
     let _refresh = STREAM_PREFETCH_CACHE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if STREAM_PREFETCH_CACHE_FRAME.load(Relaxed) == frame {
+    if STREAM_PREFETCH_CACHE_FRAME.load(std::sync::atomic::Ordering::Acquire) == frame {
         return STREAM_PREFETCH_CACHE_TIER.load(Relaxed) as u8;
     }
 
