@@ -39,34 +39,26 @@ jobs:
         shell: pwsh
         run: rustup toolchain install
 
-      - name: Locate DirectX Shader Compiler
+      - name: Download pinned DirectX Shader Compiler
         shell: pwsh
         run: |
-          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\\10\\bin'
-          $found = $null
-          if (Test-Path -LiteralPath $kits) {
-              $versions = Get-ChildItem -LiteralPath $kits -Directory -ErrorAction SilentlyContinue |
-                  Where-Object Name -Match '^\\d+\\.\\d+(\\.\\d+){0,2}$' |
-                  Sort-Object { [version]$_.Name } -Descending
-              foreach ($version in $versions) {
-                  $candidate = Join-Path $version.FullName 'x64\\dxc.exe'
-                  if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                      $found = $candidate
-                      break
-                  }
-              }
+          $version = 'v1.10.2611'
+          $archive = Join-Path $env:RUNNER_TEMP 'dxc.zip'
+          $destination = Join-Path $env:RUNNER_TEMP 'dxc'
+          $url = 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip'
+          $expected = 'c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+              throw "DXC archive SHA-256 mismatch: expected $expected, got $actual"
           }
-          if (-not $found -and (Test-Path -LiteralPath 'C:\\VulkanSDK')) {
-              $candidate = Get-ChildItem -LiteralPath 'C:\\VulkanSDK' -Filter dxc.exe -Recurse -File -ErrorAction SilentlyContinue |
-                  Select-Object -First 1
-              if ($candidate) { $found = $candidate.FullName }
-          }
-          if (-not $found) {
-              throw 'DXC was not found in the Windows SDK or Vulkan SDK. The shader build requires dxc.exe.'
-          }
-          "DXC=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          & $found -help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "DXC failed to start: $found" }
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
+          $compiler = Get-ChildItem -LiteralPath $destination -Filter dxc.exe -Recurse -File |
+              Select-Object -First 1
+          if (-not $compiler) { throw 'The verified DXC archive did not contain dxc.exe.' }
+          "DXC=$($compiler.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $compiler.FullName -help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "DXC failed to start: $($compiler.FullName)" }
 
       - name: Cache Rust build output
         uses: Swatinem/rust-cache@v2
@@ -75,7 +67,7 @@ jobs:
 
       - name: Build and package portable release
         shell: pwsh
-        run: .\\scripts\\build-release.ps1 -SkipInstaller
+        run: .\scripts\build-release.ps1 -SkipInstaller
 
       - name: Upload portable release
         uses: actions/upload-artifact@v4
