@@ -288,12 +288,31 @@ fn is_soft_readahead_path(path: &str) -> bool {
     file.ends_with(".ttpf") || file == "levels.rpf"
 }
 
+fn direct_io_requested() -> bool {
+    !matches!(
+        std::env::var("LARP_DSTORAGE_IO").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "buffered" | "none")
+    )
+}
+
+fn raw_hdd_cache_requested() -> bool {
+    matches!(
+        std::env::var("LARP_DSTORAGE_RAW_CACHE").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
 struct File {
     file: std::fs::File,
-    /// Per-worker reopened handles so concurrent `seek_read` calls don't
-    /// serialize on Windows' kernel `FILE_OBJECT` lock (#3951, ~4x faster).
+    /// Reopened buffered handles, one per worker.
     readers: Mutex<Vec<std::fs::File>>,
     no_readers: AtomicBool,
+    /// Reopened FILE_FLAG_NO_BUFFERING handles, one per worker.
+    direct_readers: Mutex<Vec<std::fs::File>>,
+    no_direct_readers: AtomicBool,
+    /// Once the drive rejects Direct I/O, keep using the buffered path for this file.
+    direct_io_disabled: AtomicBool,
+    direct_io: bool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -308,14 +327,34 @@ struct File {
 impl File {
     fn new(file: std::fs::File, id: Option<store::FileId>, name: &str) -> Self {
         let cache_id = id.as_ref().map_or(0, store::FileId::cache_id);
+        let is_hdd = hdd_priority_enabled();
         Self {
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
+            direct_readers: Mutex::new(Vec::new()),
+            no_direct_readers: AtomicBool::new(false),
+            direct_io_disabled: AtomicBool::new(false),
+            direct_io: is_hdd && direct_io_requested(),
             id,
             cache_id,
-            is_hdd: hdd_priority_enabled(),
+            is_hdd,
             soft_readahead: is_soft_readahead_path(name),
+        }
+    }
+
+    fn reopen_with_flags(&self, flags: u32) -> Option<std::fs::File> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        // SAFETY: self.file is an open handle; ReOpenFile returns a new owned handle.
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, flags) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            // SAFETY: freshly opened handle owned exclusively by this File.
+            Some(unsafe { std::fs::File::from_raw_handle(handle) })
         }
     }
 
@@ -326,20 +365,38 @@ impl File {
         if self.no_readers.load(Ordering::Relaxed) {
             return None;
         }
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
-        const GENERIC_READ: u32 = 0x8000_0000;
-        // SAFETY: `self.file` is an open handle; the reopened handle is owned by us.
-        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            if !self.no_readers.swap(true, Ordering::Relaxed) {
-                tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: ReOpenFile failed; using shared handle");
+        match self.reopen_with_flags(0) {
+            Some(reader) => Some(reader),
+            None => {
+                if !self.no_readers.swap(true, Ordering::Relaxed) {
+                    tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: ReOpenFile failed; using shared handle");
+                }
+                None
             }
+        }
+    }
+
+    fn direct_reader(&self) -> Option<std::fs::File> {
+        if !self.direct_io || self.direct_io_disabled.load(Ordering::Acquire) {
             return None;
         }
-        // SAFETY: freshly opened handle owned exclusively by this `File`.
-        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+        if let Some(reader) = self.direct_readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(reader);
+        }
+        if self.no_direct_readers.load(Ordering::Relaxed) {
+            return None;
+        }
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+        match self.reopen_with_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING) {
+            Some(reader) => Some(reader),
+            None => {
+                self.no_direct_readers.store(true, Ordering::Release);
+                if !self.direct_io_disabled.swap(true, Ordering::AcqRel) {
+                    tracing::warn!(error = %std::io::Error::last_os_error(), "dstorage: Direct I/O handle unavailable; falling back to buffered reads");
+                }
+                None
+            }
+        }
     }
 }
 
@@ -1548,33 +1605,54 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        // A file read into a title address is the kernel's write, and the
-        // kernel does not fault into the GPU side's guard: a block guarded
-        // again between `kernel_write_begins` and the read (the guard over all
-        // the views of a page protects other views from other threads) made
-        // the read fail with ERROR_INVALID_USER_BUFFER, and the title stops
-        // at the failed request (runs amd-C and amd-C2, seconds after the
-        // world's first frame). It is read beside and copied in: our copy
-        // faults into the guard like the title's own writes.
+        // Small raw cache entries are only eligible for file-backed HDD reads.
+        let raw_wanted = if raw_hdd_cache_requested() && file_is_hdd(request) {
+            store::wanted(request, file_id(request), true)
+        } else {
+            None
+        };
+        if let Some(wanted) = &raw_wanted {
+            if let Some(stored) = stats::timed(Phase::Store, || wanted.get())
+                && stored.bytes().len() == size
+            {
+                stats::timed(Phase::Write, || {
+                    into_destination(request, into, size, |out| {
+                        out.copy_from_slice(stored.bytes());
+                        Ok(size)
+                    })
+                })
+                .map_err(|hr| fail(hr, "copying raw SSD cache hit"))?;
+                return Ok(Served::Stored);
+            }
+        }
+        // A file read into a title address is bounced through normal host memory:
+        // the copy faults into the title's guarded-memory machinery correctly.
         let bounce = options & MEMORY_SOURCE == 0;
-        return stats::timed(Phase::Write, || {
+        let mut kept = None;
+        let result = stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
                 let mut data = vec![0; size];
                 read_into(request, &mut data)?;
+                if let Some(wanted) = &raw_wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&data));
+                }
                 out.copy_from_slice(&data);
                 Ok(size)
             })
         })
-        .map(|()| Served::Plain)
-        .map_err(|hr| fail(hr, "copying"));
+        .map_err(|hr| fail(hr, "copying"))?;
+        if let (Some(wanted), Some(kept)) = (raw_wanted, kept) {
+            wanted.put(kept);
+        }
+        return Ok(if result.is_ok() { Served::Plain } else { Served::Plain });
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
+    let wanted = store::wanted(request, file_id(request), false);
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
@@ -1615,6 +1693,15 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         "dstorage: request done"
     );
     Ok(Served::Decoded)
+}
+
+/// Whether this request is backed by a file the launcher identified as HDD.
+fn file_is_hdd(request: &Request) -> bool {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return false;
+    }
+    // SAFETY: a file object created by open_file; requests hold a reference until completion.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.is_hdd
 }
 
 /// The store's name for a request's file (none for a memory source).
@@ -1813,19 +1900,148 @@ fn retried(error: &std::io::Error) {
     }
 }
 
-/// One positional read, retrying only transient Windows resource failures.
-fn read_file_once(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+/// Whether a Direct I/O error means this volume/driver does not support
+/// the unbuffered request shape. Disable it for this open file and retry buffered.
+fn direct_io_unsupported(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(1 | 50 | 87 | 1784))
+}
+
+/// One positional read, retrying transient Windows resource failures and
+/// falling back to the ordinary cached file handle if Direct I/O is rejected.
+fn read_file_once(
+    entry: &File,
+    buffered: &std::fs::File,
+    direct: Option<&std::fs::File>,
+    out: &mut [u8],
+    offset: u64,
+) -> std::io::Result<usize> {
     let mut waited = 0;
     loop {
-        match file.seek_read(out, offset) {
+        let result = if direct.is_some() && !entry.direct_io_disabled.load(Ordering::Acquire) {
+            read_direct(direct.expect("checked Direct I/O handle"), out, offset)
+        } else {
+            buffered.seek_read(out, offset)
+        };
+        match result {
+            Err(error) if direct.is_some() && direct_io_unsupported(&error) => {
+                if !entry.direct_io_disabled.swap(true, Ordering::AcqRel) {
+                    tracing::warn!(%error, "dstorage: Direct I/O rejected by the drive; switching this file to buffered reads");
+                }
+                continue;
+            }
             Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
                 retried(&error);
                 std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
                 waited += 1;
             }
-            result => return result,
+            other => return other,
         }
     }
+}
+
+/// Waits for one Windows overlapped read to complete before returning its buffer.
+fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE, ResetEvent,
+    };
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    struct Event(HANDLE);
+    impl Drop for Event {
+        fn drop(&mut self) {
+            // SAFETY: this thread-local event is owned by this wrapper.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    thread_local! {
+        static DONE: Event = Event(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+    }
+    DONE.with(|done| {
+        if done.0.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Reset the manual-reset event before reusing the OVERLAPPED structure.
+        if unsafe { ResetEvent(done.0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut overlapped = OVERLAPPED { hEvent: done.0, ..Default::default() };
+        overlapped.Anonymous.Anonymous.Offset = offset as u32;
+        overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+        let len = out.len().min(1 << 30) as u32;
+        let mut completed = 0u32;
+        // SAFETY: out and OVERLAPPED remain valid until GetOverlappedResult completes.
+        let started = unsafe {
+            ReadFile(
+                file.as_raw_handle(),
+                out.as_mut_ptr(),
+                len,
+                std::ptr::null_mut(),
+                &mut overlapped,
+            )
+        } != 0;
+        let mut error = std::io::Error::last_os_error();
+        let success = if started || error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+            // SAFETY: the operation and buffer remain alive until this wait returns.
+            let ok = unsafe { GetOverlappedResult(file.as_raw_handle(), &overlapped, &mut completed, 1) } != 0;
+            error = std::io::Error::last_os_error();
+            ok
+        } else {
+            false
+        };
+        if success {
+            Ok(completed as usize)
+        } else if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+            Ok(0)
+        } else {
+            Err(error)
+        }
+    })
+}
+
+const DIRECT_IO_SECTOR: usize = 4096;
+const DIRECT_IO_MAX_READ: usize = 1 << 20;
+
+/// Returns the sector-aligned (offset, length, prefix) covering a requested range.
+fn direct_io_layout(offset: u64, len: usize) -> Option<(u64, usize, usize)> {
+    let sector = DIRECT_IO_SECTOR as u64;
+    let prefix = usize::try_from(offset % sector).ok()?;
+    let aligned_len = prefix.checked_add(len)?.checked_add(DIRECT_IO_SECTOR - 1)?
+        & !(DIRECT_IO_SECTOR - 1);
+    if aligned_len == 0 || aligned_len > DIRECT_IO_MAX_READ {
+        return None;
+    }
+    Some((offset - prefix as u64, aligned_len, prefix))
+}
+
+/// Reads unbuffered from the aligned sectors surrounding the requested bytes.
+/// The caller uses a per-worker handle opened with OVERLAPPED | NO_BUFFERING.
+fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    let Some((aligned_offset, aligned_len, prefix)) = direct_io_layout(offset, out.len()) else {
+        return file.seek_read(out, offset);
+    };
+    if offset.is_multiple_of(DIRECT_IO_SECTOR as u64)
+        && out.len().is_multiple_of(DIRECT_IO_SECTOR)
+        && (out.as_ptr() as usize).is_multiple_of(DIRECT_IO_SECTOR)
+    {
+        return read_overlapped(file, out, offset);
+    }
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Vec<u8>> =
+            std::cell::RefCell::new(vec![0u8; DIRECT_IO_MAX_READ + DIRECT_IO_SECTOR]);
+    }
+    BUFFER.with_borrow_mut(|buffer| {
+        let skip = buffer.as_ptr().align_offset(DIRECT_IO_SECTOR);
+        let aligned = &mut buffer[skip..skip + aligned_len];
+        let read = read_overlapped(file, aligned, aligned_offset)?;
+        let count = read.saturating_sub(prefix).min(out.len());
+        if count > 0 {
+            out[..count].copy_from_slice(&aligned[prefix..prefix + count]);
+        }
+        Ok(count)
+    })
 }
 
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -1836,8 +2052,10 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let owned = entry.reader();
+    let direct_owned = entry.direct_reader();
+    let owned = if direct_owned.is_none() { entry.reader() } else { None };
     let file = owned.as_ref().unwrap_or(&entry.file);
+    let direct_file = direct_owned.as_ref();
 
     let result = if entry.is_hdd {
         // Hydra Soft mode: split large HDD requests into bounded pieces so an
@@ -1871,7 +2089,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
                 let (read_result, raw_end) = {
                     let mut raw_end = chunk_offset;
                     let mut raw_read = |buffer: &mut [u8], at: u64| {
-                        let result = read_file_once(file, buffer, at);
+                        let result = read_file_once(entry, file, direct_file, buffer, at);
                         if let Ok(count) = &result {
                             raw_end = at.saturating_add(*count as u64);
                         }
@@ -1911,7 +2129,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             if done == out.len() {
                 break Ok(());
             }
-            match read_file_once(file, &mut out[done..], request.offset + done as u64) {
+            match read_file_once(entry, file, direct_file, &mut out[done..], request.offset + done as u64) {
                 Ok(0) => break Err(END_OF_FILE),
                 Ok(count) => done += count,
                 Err(error) => break Err(from_win32(&error)),
@@ -1921,6 +2139,13 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 
     if let Some(reader) = owned {
         entry.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+    }
+    if let Some(reader) = direct_owned {
+        if !entry.direct_io_disabled.load(Ordering::Acquire) {
+            entry.direct_readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+        }
+        // If Direct I/O was rejected, drop this unbuffered handle rather than
+        // returning it to a pool that would repeatedly issue the same failing I/O.
     }
     result
 }
