@@ -71,7 +71,7 @@ $dataDir = if ($paths -and $paths.dataDir) { $paths.dataDir } elseif (Test-Path 
 $cacheDir = if ($paths -and $paths.cacheDir) { $paths.cacheDir } else { Join-Path $base 'cache' }
 
 # Set for this run only: a window that runs the script again starts clean.
-$names = 'LARP_FSR_PATH', 'LARP_RESOLUTION', 'LARP_FRAME_RATE', 'LARP_DATA_DIR', 'LARP_CACHE_DIR', 'LARP_DSTORAGE_WORKERS', 'LARP_DSTORAGE_PRIO_HDD'
+$names = 'LARP_FSR_PATH', 'LARP_RESOLUTION', 'LARP_FRAME_RATE', 'LARP_DATA_DIR', 'LARP_CACHE_DIR', 'LARP_DSTORAGE_WORKERS', 'LARP_DSTORAGE_PRIO_HDD', 'LARP_DSTORAGE_IO', 'LARP_DSTORAGE_RAW_CACHE'
 $saved = @{}
 foreach ($k in $names) { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
 try {
@@ -91,6 +91,12 @@ try {
         if ($media -eq 'HDD') {
             if ([string]::IsNullOrWhiteSpace($env:LARP_DSTORAGE_PRIO_HDD)) {
                 $env:LARP_DSTORAGE_PRIO_HDD = 'soft'
+            }
+            if ([string]::IsNullOrWhiteSpace($env:LARP_DSTORAGE_IO)) {
+                $env:LARP_DSTORAGE_IO = 'direct'
+            }
+            if ([string]::IsNullOrWhiteSpace($env:LARP_DSTORAGE_RAW_CACHE)) {
+                $env:LARP_DSTORAGE_RAW_CACHE = '1'
             }
             if ([string]::IsNullOrWhiteSpace($env:LARP_DSTORAGE_WORKERS)) {
                 $env:LARP_DSTORAGE_WORKERS = '2'
