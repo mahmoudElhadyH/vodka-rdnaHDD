@@ -273,12 +273,104 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'dstorageCacheGb',
-    label: 'DirectStorage Cache Cap',
-    description: 'Maximum decoded data kept in the DirectStorage disk cache under the Cache Directory. Default is 20 GB; use an SSD for this folder. This is a decoded-results cache, not a full copy of the game.',
+    label: 'Decoded DirectStorage Cache',
+    description: 'Maximum persistent decoded-data cache stored under Settings → Game & Paths → Cache Directory. Set 0 to disable it. This is not a full copy of the game.',
     control: 'integer',
     min: 0,
+    max: 128,
     placeholder: '20',
-    unit: 'GB',
+    unit: 'GiB',
+  },
+  {
+    key: 'dstorageHddMode',
+    label: 'HDD Streaming Mode',
+    description: 'Auto enables Soft only when the game drive is detected as a rotational HDD. Soft uses conservative read scheduling; Full enables broader read-ahead and the RAM-aware worker pool. Off disables the HDD-specific scheduler.',
+    control: 'select',
+    choices: [
+      ['auto', 'Auto · Detect drive'],
+      ['off', 'Off'],
+      ['soft', 'Soft · Conservative HDD'],
+      ['full', 'Full · Aggressive HDD'],
+    ],
+  },
+  {
+    key: 'dstorageWorkers',
+    label: 'DirectStorage Workers',
+    description: 'Number of file/decode workers. Auto uses 2 in Soft mode and the runtime RAM-aware policy in Full mode. More workers can increase random HDD seeks; tune carefully.',
+    control: 'integer',
+    min: 1,
+    max: 64,
+    placeholder: 'Auto',
+  },
+  {
+    key: 'dstorageIo',
+    label: 'Disk I/O Method',
+    description: 'Buffered is the recommended default and matches Hydra. Direct uses Windows NO_BUFFERING with 4 KiB alignment and falls back to buffered reads if rejected by the drive or driver.',
+    control: 'select',
+    choices: [
+      ['buffered', 'Buffered · Recommended'],
+      ['direct', 'Direct I/O · Experimental'],
+    ],
+  },
+  {
+    key: 'dstorageRawCache',
+    label: 'Raw HDD Read Cache',
+    description: 'Cache exact small uncompressed HDD reads (up to 256 KiB) on the SSD. The first read still comes from HDD; repeated matching requests can hit the persistent cache.',
+    control: 'toggle',
+  },
+  {
+    key: 'dstorageReadahead',
+    label: 'RAM Read-ahead',
+    description: 'Keep adjacent bytes from small reads in RAM to reduce repeated HDD seeks. Soft applies it to .ttpf and levels.rpf; Full applies it to all eligible HDD files.',
+    control: 'toggle',
+  },
+  {
+    key: 'dstorageReadaheadSlots',
+    label: 'Read-ahead Slots',
+    description: 'Number of separate RAM read-ahead blocks retained at once (1–64). Higher values use more RAM.',
+    control: 'integer',
+    min: 1,
+    max: 64,
+  },
+  {
+    key: 'dstorageReadaheadKb',
+    label: 'Read-ahead Block Size',
+    description: 'Size of each RAM read-ahead block. Larger blocks can reduce sequential seeks but may read unused data on random access.',
+    control: 'select',
+    choices: [['64', '64 KiB'], ['128', '128 KiB'], ['256', '256 KiB'], ['512', '512 KiB'], ['1024', '1 MiB']],
+  },
+  {
+    key: 'dstorageChunkKb',
+    label: 'HDD Preemption Chunk',
+    description: 'Maximum bytes read per HDD arbitration turn before another queued request may use the drive. Smaller chunks improve preemption; larger chunks reduce lock handoffs.',
+    control: 'select',
+    choices: [['64', '64 KiB'], ['128', '128 KiB'], ['256', '256 KiB'], ['512', '512 KiB · Hydra baseline'], ['1024', '1 MiB'], ['2048', '2 MiB'], ['4096', '4 MiB']],
+  },
+  {
+    key: 'dstorageWorldPriority',
+    label: 'World & Collision Priority',
+    description: 'Promote world archives, roads, navmesh and collision requests above normal assets, independent of camera movement.',
+    control: 'toggle',
+  },
+  {
+    key: 'dstorageCameraPrefetch',
+    label: 'Camera Velocity Scheduling',
+    description: 'Estimate camera speed and look-ahead, then demote background media while moving quickly or when the queue is backed up. This prioritizes requests already submitted by the game; it does not invent future asset reads.',
+    control: 'toggle',
+  },
+  {
+    key: 'dstorageSoftBgConc',
+    label: 'Soft Background Concurrency',
+    description: 'Maximum concurrent non-urgent file/decode jobs in Soft mode. Background audio/movie/media has its own one-job limit.',
+    control: 'select',
+    choices: pairChoices('1', '2', '3', '4', '5', '6', '7', '8'),
+  },
+  {
+    key: 'dstorageSoftMbPerFrame',
+    label: 'Soft Background Budget',
+    description: 'Maximum non-urgent bytes admitted per 50 ms scheduler window in Soft mode. Higher values allow background assets to catch up faster but can compete more with world streaming.',
+    control: 'select',
+    choices: [['1', '1 MiB'], ['2', '2 MiB'], ['4', '4 MiB'], ['8', '8 MiB · Hydra baseline'], ['16', '16 MiB'], ['32', '32 MiB'], ['64', '64 MiB'], ['128', '128 MiB']],
   },
   {
     key: 'mfgUnlocker',
@@ -305,6 +397,7 @@ export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'upscaling', label: 'Upscaling & Frame Gen' },
   { id: 'keybinds', label: 'Keybinds' },
   { id: 'game', label: 'Game & Paths' },
+  { id: 'storage', label: 'Storage & Streaming' },
   { id: 'advanced', label: 'Advanced' },
 ]
 
@@ -460,6 +553,21 @@ export const upscalingTabFields: string[] = [
 
 /** Game & everyday paths tab (launch preference + core user directories). */
 export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
+export const storageTabFields: string[] = [
+  'dstorageHddMode',
+  'dstorageWorkers',
+  'dstorageIo',
+  'dstorageCacheGb',
+  'dstorageRawCache',
+  'dstorageReadahead',
+  'dstorageReadaheadSlots',
+  'dstorageReadaheadKb',
+  'dstorageChunkKb',
+  'dstorageWorldPriority',
+  'dstorageCameraPrefetch',
+  'dstorageSoftBgConc',
+  'dstorageSoftMbPerFrame',
+]
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
@@ -471,7 +579,6 @@ export const advancedEngineFields: string[] = [
   'streamBudget',
   'cardBudget',
   'keptMipsMb',
-  'dstorageCacheGb',
   'scaling_mode',
   'taa',
   'motion_blur_limit',
