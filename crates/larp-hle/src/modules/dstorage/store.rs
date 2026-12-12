@@ -680,6 +680,20 @@ impl Drop for Kept {
 }
 
 impl Wanted<'_> {
+    /// Whether the key is present in the in-memory index. This is a fast
+    /// hint for worker partitioning; the actual read still verifies the record
+    /// and falls back to HDD on a miss or corrupt entry.
+    pub(crate) fn is_indexed(&self) -> bool {
+        let Some(store) = STORE.get() else {
+            return false;
+        };
+        store
+            .index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&self.key)
+    }
+
     /// The stored result, checked, if there is one.
     pub(crate) fn get(&self) -> Option<Stored> {
         if STATE.load(Acquire) != READY {
