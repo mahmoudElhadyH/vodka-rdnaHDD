@@ -81,8 +81,9 @@ try {
     if (-not $env:LARP_DATA_DIR) { $env:LARP_DATA_DIR = $dataDir }
     if (-not $env:LARP_CACHE_DIR) { $env:LARP_CACHE_DIR = $cacheDir }
 
-    # Detect the game volume independently of the worker override. On HDD,
-    # enable Hydra Soft streaming; keep two workers as the conservative default.
+    # Detect the game volume independently of the worker override.
+    # Soft keeps a conservative 2-worker cap; Full leaves the runtime's
+    # physical-RAM-aware worker policy in control.
     $drive = (Split-Path -Qualifier $Game).TrimEnd(':')
     if ($drive) {
         $media = Get-Partition -DriveLetter $drive -ErrorAction SilentlyContinue |
@@ -92,6 +93,7 @@ try {
             if ([string]::IsNullOrWhiteSpace($env:LARP_DSTORAGE_PRIO_HDD)) {
                 $env:LARP_DSTORAGE_PRIO_HDD = 'soft'
             }
+            $hddMode = $env:LARP_DSTORAGE_PRIO_HDD.Trim().ToLowerInvariant()
             if ([string]::IsNullOrWhiteSpace($env:LARP_DSTORAGE_IO)) {
                 $env:LARP_DSTORAGE_IO = 'direct'
             }
@@ -99,10 +101,14 @@ try {
                 $env:LARP_DSTORAGE_RAW_CACHE = '1'
             }
             if ([string]::IsNullOrWhiteSpace($env:LARP_DSTORAGE_WORKERS)) {
-                $env:LARP_DSTORAGE_WORKERS = '2'
-                Write-Host 'Rotational HDD detected: using Hydra Soft streaming and 2 DirectStorage workers (override with LARP_DSTORAGE_WORKERS).'
+                if ($hddMode -eq 'full' -or $hddMode -eq '1') {
+                    Write-Host 'Rotational HDD detected: Hydra Full streaming enabled; using the runtime RAM-aware worker count.'
+                } else {
+                    $env:LARP_DSTORAGE_WORKERS = '2'
+                    Write-Host 'Rotational HDD detected: using Hydra Soft streaming and 2 DirectStorage workers (override with LARP_DSTORAGE_WORKERS).'
+                }
             } else {
-                Write-Host "Rotational HDD detected: Hydra Soft streaming enabled with $env:LARP_DSTORAGE_WORKERS DirectStorage workers."
+                Write-Host "Rotational HDD detected: Hydra $hddMode streaming enabled with $env:LARP_DSTORAGE_WORKERS DirectStorage workers."
             }
         }
     }
