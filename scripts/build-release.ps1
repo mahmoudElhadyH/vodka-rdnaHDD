@@ -203,14 +203,20 @@ if ($SkipBuild) {
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = $null
-        # Clear the fat-LTO profile overrides used for vodka.exe. Cargo treats an
-        # empty CARGO_PROFILE_RELEASE_CODEGEN_UNITS as invalid instead of using
-        # the launcher's own profile defaults.
-        CARGO_PROFILE_RELEASE_LTO = $null
-        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $null
         CARGO_TARGET_DIR = $launcherTargetDir
         VODKA_BUILD_ID = $buildId
-    } { cargo build --release --locked }
+    } {
+        # Remove game-only Cargo profile overrides from the actual process
+        # environment before launching Cargo for the Tauri launcher.
+        foreach ($name in @(
+            'CARGO_PROFILE_RELEASE',
+            'CARGO_PROFILE_RELEASE_LTO',
+            'CARGO_PROFILE_RELEASE_CODEGEN_UNITS'
+        )) {
+            Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+        }
+        cargo build --release --locked
+    }
 }
 
 Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
