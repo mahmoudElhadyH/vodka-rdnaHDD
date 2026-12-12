@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [hydra-hdd-optimization]
+    branches: [hydra-hdd-optimization, v1.3.0-hdd-predictive-streaming]
   workflow_dispatch:
 
 permissions:

@@ -69,6 +69,11 @@ export interface LaunchOptions {
   dstorageReadaheadKb: number
   dstorageChunkKb: number
   dstorageCameraPrefetch: boolean
+  streamPrefetch: boolean
+  streamPrefetchBoost: string
+  streamPrefetchMemoryGuard: boolean
+  streamPrefetchMinRamMb: number
+  streamPrefetchMinVramMb: number
   dstorageWorldPriority: boolean
   dstorageSoftBgConc: number
   dstorageSoftMbPerFrame: number

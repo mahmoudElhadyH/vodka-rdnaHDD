@@ -280,6 +280,11 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DSTORAGE_SOFT_BG_CONC",
     "LARP_DSTORAGE_SOFT_MB_PER_FRAME",
     "LARP_CAMERA_VELOCITY_PREFETCH",
+    "LARP_STREAM_PREFETCH",
+    "LARP_STREAM_PREFETCH_BOOST",
+    "LARP_STREAM_PREFETCH_MEMORY_GUARD",
+    "LARP_STREAM_PREFETCH_MIN_RAM_MB",
+    "LARP_STREAM_PREFETCH_MIN_VRAM_MB",
     "LARP_SKIP_INTRO",
 ];
 
@@ -400,7 +405,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
                 .env("LARP_DSTORAGE_READAHEAD_KB", storage.dstorage_readahead_kb.to_string())
                 .env("LARP_DSTORAGE_CHUNK_KB", storage.dstorage_chunk_kb.to_string())
                 .env("LARP_DSTORAGE_WORLD_PRIORITY", if storage.dstorage_world_priority { "1" } else { "0" })
-                .env("LARP_CAMERA_VELOCITY_PREFETCH", if storage.dstorage_camera_prefetch { "1" } else { "0" });
+                .env("LARP_CAMERA_VELOCITY_PREFETCH", if storage.dstorage_camera_prefetch { "1" } else { "0" })
+                .env("LARP_STREAM_PREFETCH", if storage.stream_prefetch { "1" } else { "0" })
+                .env("LARP_STREAM_PREFETCH_BOOST", &storage.stream_prefetch_boost)
+                .env("LARP_STREAM_PREFETCH_MEMORY_GUARD", if storage.stream_prefetch_memory_guard { "1" } else { "0" })
+                .env("LARP_STREAM_PREFETCH_MIN_RAM_MB", storage.stream_prefetch_min_ram_mb.to_string())
+                .env("LARP_STREAM_PREFETCH_MIN_VRAM_MB", storage.stream_prefetch_min_vram_mb.to_string());
 
             if mode == "soft" {
                 child
@@ -1467,6 +1477,11 @@ mod tests {
         launch.dstorage_readahead_kb = 128;
         launch.dstorage_chunk_kb = 1024;
         launch.dstorage_camera_prefetch = false;
+        launch.stream_prefetch = true;
+        launch.stream_prefetch_boost = "1.30".into();
+        launch.stream_prefetch_memory_guard = false;
+        launch.stream_prefetch_min_ram_mb = 3072;
+        launch.stream_prefetch_min_vram_mb = 2048;
         launch.dstorage_world_priority = false;
         launch.dstorage_soft_bg_conc = 3;
         launch.dstorage_soft_mb_per_frame = 16;
@@ -1496,6 +1511,11 @@ mod tests {
             "LARP_DSTORAGE_SOFT_BG_CONC",
             "LARP_DSTORAGE_SOFT_MB_PER_FRAME",
             "LARP_CAMERA_VELOCITY_PREFETCH",
+            "LARP_STREAM_PREFETCH",
+            "LARP_STREAM_PREFETCH_BOOST",
+            "LARP_STREAM_PREFETCH_MEMORY_GUARD",
+            "LARP_STREAM_PREFETCH_MIN_RAM_MB",
+            "LARP_STREAM_PREFETCH_MIN_VRAM_MB",
         ] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
@@ -1510,6 +1530,11 @@ mod tests {
         assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_CHUNK_KB")], Some(std::ffi::OsStr::new("1024")));
         assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_WORLD_PRIORITY")], Some(std::ffi::OsStr::new("0")));
         assert_eq!(env[std::ffi::OsStr::new("LARP_CAMERA_VELOCITY_PREFETCH")], Some(std::ffi::OsStr::new("0")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_STREAM_PREFETCH")], Some(std::ffi::OsStr::new("1")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_STREAM_PREFETCH_BOOST")], Some(std::ffi::OsStr::new("1.30")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_STREAM_PREFETCH_MEMORY_GUARD")], Some(std::ffi::OsStr::new("0")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_STREAM_PREFETCH_MIN_RAM_MB")], Some(std::ffi::OsStr::new("3072")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_STREAM_PREFETCH_MIN_VRAM_MB")], Some(std::ffi::OsStr::new("2048")));
         assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_SOFT_BG_CONC")], Some(std::ffi::OsStr::new("3")));
         assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_SOFT_MB_PER_FRAME")], Some(std::ffi::OsStr::new("16")));
         for key in &set {

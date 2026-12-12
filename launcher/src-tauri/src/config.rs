@@ -77,6 +77,11 @@ pub struct LaunchOptions {
     pub dstorage_readahead_kb: u16,
     pub dstorage_chunk_kb: u16,
     pub dstorage_camera_prefetch: bool,
+    pub stream_prefetch: bool,
+    pub stream_prefetch_boost: String,
+    pub stream_prefetch_memory_guard: bool,
+    pub stream_prefetch_min_ram_mb: u16,
+    pub stream_prefetch_min_vram_mb: u16,
     pub dstorage_world_priority: bool,
     pub dstorage_soft_bg_conc: u8,
     pub dstorage_soft_mb_per_frame: u16,
@@ -124,6 +129,11 @@ impl Default for LaunchOptions {
             dstorage_readahead_kb: 256,
             dstorage_chunk_kb: 512,
             dstorage_camera_prefetch: true,
+            stream_prefetch: true,
+            stream_prefetch_boost: "1.20".into(),
+            stream_prefetch_memory_guard: true,
+            stream_prefetch_min_ram_mb: 2048,
+            stream_prefetch_min_vram_mb: 1536,
             dstorage_world_priority: true,
             dstorage_soft_bg_conc: 2,
             dstorage_soft_mb_per_frame: 8,
@@ -387,6 +397,18 @@ impl Config {
         ensure!([64, 128, 256, 512, 1024, 2048, 4096].contains(&options.dstorage_chunk_kb), "HDD chunk size must be between 64 and 4096 KiB");
         ensure!((1..=8).contains(&options.dstorage_soft_bg_conc), "Soft background concurrency must be between 1 and 8");
         ensure!([1, 2, 4, 8, 16, 32, 64, 128].contains(&options.dstorage_soft_mb_per_frame), "Soft background budget must be between 1 and 128 MiB");
+        ensure!(
+            ["1.0", "1.05", "1.10", "1.20", "1.30", "1.50"].contains(&options.stream_prefetch_boost.as_str()),
+            "Choose a supported predictive texture-distance boost"
+        );
+        ensure!(
+            [1024, 1536, 2048, 3072, 4096, 6144, 8192].contains(&options.stream_prefetch_min_ram_mb),
+            "Choose a supported predictive-streaming RAM reserve"
+        );
+        ensure!(
+            [768, 1024, 1536, 2048, 2560, 3072, 4096, 6144].contains(&options.stream_prefetch_min_vram_mb),
+            "Choose a supported predictive-streaming VRAM reserve"
+        );
         ensure!(
             matches!(
                 self.theme.preset.as_str(),

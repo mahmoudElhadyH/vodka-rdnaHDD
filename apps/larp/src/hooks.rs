@@ -14,6 +14,136 @@ static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
+/// Verified RAGE streaming-motion and pool counters for the supported game build.
+static STREAM_MOTION_SPEED_AT: AtomicUsize = AtomicUsize::new(0);
+static STREAM_MOTION_ENABLE_AT: AtomicUsize = AtomicUsize::new(0);
+static STREAM_MOTION_THRESHOLD_AT: AtomicUsize = AtomicUsize::new(0);
+static STREAM_POOL_USED_AT: AtomicUsize = AtomicUsize::new(0);
+static STREAM_POOL_BUDGET_AT: AtomicUsize = AtomicUsize::new(0);
+static STREAM_POOL_STARVED_AT: AtomicUsize = AtomicUsize::new(0);
+
+fn stream_prefetch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_STREAM_PREFETCH")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+fn stream_prefetch_memory_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_STREAM_PREFETCH_MEMORY_GUARD")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn stream_prefetch_boost() -> f32 {
+    static BOOST: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *BOOST.get_or_init(|| {
+        std::env::var("LARP_STREAM_PREFETCH_BOOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.20)
+            .clamp(1.0, 1.50)
+    })
+}
+
+fn stream_prefetch_min_ram_mb() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("LARP_STREAM_PREFETCH_MIN_RAM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2048)
+            .clamp(1024, 8192)
+    })
+}
+
+fn stream_prefetch_min_vram_mb() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("LARP_STREAM_PREFETCH_MIN_VRAM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1536)
+            .clamp(768, 8192)
+    })
+}
+
+/// Increase texture-detail request distance as the title's streaming-motion
+/// speed rises. This is texture-band look-ahead, not a new file-read queue
+/// or a geometry/road LOD override.
+fn predictive_texture_scale(scale: f32) -> f32 {
+    if !stream_prefetch_enabled() || !scale.is_finite() || scale <= 0.0 {
+        return scale;
+    }
+    let speed_at = STREAM_MOTION_SPEED_AT.load(Ordering::Acquire);
+    let enabled_at = STREAM_MOTION_ENABLE_AT.load(Ordering::Acquire);
+    let threshold_at = STREAM_MOTION_THRESHOLD_AT.load(Ordering::Acquire);
+    if speed_at == 0 || enabled_at == 0 || threshold_at == 0 {
+        return scale;
+    }
+
+    // SAFETY: these addresses come only from the exact executable's verified
+    // MipCounts table, and the game image remains mapped for the run.
+    let (speed, motion_enabled, raw_threshold) = unsafe {
+        (
+            (speed_at as *const f32).read_volatile(),
+            (enabled_at as *const u8).read_volatile(),
+            (threshold_at as *const f32).read_volatile(),
+        )
+    };
+    if motion_enabled == 0 || !speed.is_finite() || speed <= 0.0 {
+        return scale;
+    }
+    let threshold = if raw_threshold.is_finite() && raw_threshold > 0.0 {
+        raw_threshold.clamp(1.0, 30.0)
+    } else {
+        8.0
+    };
+    if speed <= threshold {
+        return scale;
+    }
+
+    if stream_prefetch_memory_guard() {
+        let used_at = STREAM_POOL_USED_AT.load(Ordering::Acquire);
+        let budget_at = STREAM_POOL_BUDGET_AT.load(Ordering::Acquire);
+        let starved_at = STREAM_POOL_STARVED_AT.load(Ordering::Acquire);
+        if used_at == 0 || budget_at == 0 || starved_at == 0 {
+            return scale;
+        }
+        // SAFETY: these counters are documented fields in the same verified
+        // game-build table; they are aligned title globals.
+        let (used, budget, starved) = unsafe {
+            (
+                (used_at as *const u64).read_volatile(),
+                (budget_at as *const u64).read_volatile(),
+                (starved_at as *const u8).read_volatile(),
+            )
+        };
+        if larp_gpu::cardmem::predictive_prefetch_memory_tier(
+            used,
+            budget,
+            starved != 0,
+            stream_prefetch_min_ram_mb(),
+            stream_prefetch_min_vram_mb(),
+        ) < 2
+        {
+            return scale;
+        }
+    }
+
+    // Ramp the distance boost from the game's motion threshold to 38 m/s.
+    let t = ((speed - threshold) / (38.0 - threshold).max(1.0)).clamp(0.0, 1.0);
+    let multiplier = 1.0 + (stream_prefetch_boost() - 1.0) * t;
+    scale / (multiplier * multiplier)
+}
+
+
 fn opt_fence_wait_enabled() -> bool {
     match std::env::var("LARP_OPT_FENCE_WAIT").ok().as_deref().map(str::trim) {
         Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
@@ -1910,7 +2040,7 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
+    let x = d2 * predictive_texture_scale(scale);
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
         0
@@ -1931,10 +2061,42 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
 /// detail of the menu then takes effect. Call before the title runs.
 pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the texture detail option does nothing";
-    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
+    let Some(title_hooks) = larp_game::hooks::hooks(blake3_hex) else {
         tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds): {WITHOUT}");
         return;
     };
+    let Some(f) = title_hooks.stream_band else {
+        tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds): {WITHOUT}");
+        return;
+    };
+    // Predictive streaming uses only this executable's verified motion and pool fields.
+    if let Some(m) = title_hooks.mip_counts {
+        STREAM_MOTION_SPEED_AT.store(base + m.motion + 0x10, Ordering::Release);
+        STREAM_MOTION_ENABLE_AT.store(base + m.motion + 0x1D, Ordering::Release);
+        STREAM_MOTION_THRESHOLD_AT.store(base + m.motion + 0x30, Ordering::Release);
+        STREAM_POOL_USED_AT.store(base + m.used, Ordering::Release);
+        STREAM_POOL_BUDGET_AT.store(base + m.budget, Ordering::Release);
+        STREAM_POOL_STARVED_AT.store(base + m.starved, Ordering::Release);
+        if stream_prefetch_enabled() {
+            tracing::info!(
+                boost = stream_prefetch_boost(),
+                memory_guard = stream_prefetch_memory_guard(),
+                min_free_ram_mb = stream_prefetch_min_ram_mb(),
+                min_free_vram_mb = stream_prefetch_min_vram_mb(),
+                "predictive texture streaming: verified motion and memory-pool signals attached"
+            );
+        }
+    } else {
+        STREAM_MOTION_SPEED_AT.store(0, Ordering::Release);
+        STREAM_MOTION_ENABLE_AT.store(0, Ordering::Release);
+        STREAM_MOTION_THRESHOLD_AT.store(0, Ordering::Release);
+        STREAM_POOL_USED_AT.store(0, Ordering::Release);
+        STREAM_POOL_BUDGET_AT.store(0, Ordering::Release);
+        STREAM_POOL_STARVED_AT.store(0, Ordering::Release);
+        if stream_prefetch_enabled() {
+            tracing::warn!("predictive texture streaming: no verified motion/pool fields for this executable; boost remains inactive");
+        }
+    }
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by
     // the call; the replacement has the function's signature and no title code runs yet.
     match unsafe { larp_loader::replace(base + f.rva, f.entry, stream_band as *const () as usize) } {

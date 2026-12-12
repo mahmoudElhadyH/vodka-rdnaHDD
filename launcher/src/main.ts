@@ -2228,12 +2228,17 @@ function drawSettingsTabContent(): void {
       </div>
       <div class="adv-section">
         <h3 class="adv-section-title">Priority &amp; Background Traffic</h3>
-        <div class="flat-rows">${storageTabFields.slice(10).map(renderFieldByKey).join('')}</div>
+        <div class="flat-rows">${storageTabFields.slice(10, 13).map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Predictive Texture Streaming &amp; Memory Guard</h3>
+        <div class="flat-rows">${storageTabFields.slice(13).map(renderFieldByKey).join('')}</div>
+        <p class="setting-desc">Texture Page Wakeup is automatic: after DirectStorage finishes writing title texture memory, VODKA notifies the texture-upload path. It stays enabled for correctness and is not exposed as an unsafe off switch.</p>
       </div>
       <div class="callout" role="note">
         <div class="callout-body">
           <span class="callout-icon">${icons.info}</span>
-          <p class="callout-text">Recommended starting point for a mechanical HDD: Auto mode, Buffered I/O, 2 workers, 16 read-ahead slots × 256 KiB, 512 KiB chunks, and the Hydra 8 MiB / 50 ms Soft background budget. Keep the Cache Directory on your SSD.</p>
+          <p class="callout-text">Recommended HDD starting point: Auto mode, Buffered I/O, 2 workers, 16 read-ahead slots × 256 KiB, 512 KiB chunks, predictive texture streaming at +20%, and the RAM/VRAM guard enabled. Keep the Cache Directory on your SSD. The predictive boost only activates when the executable has the verified streaming-motion fields and memory headroom is Green.</p>
         </div>
       </div>`
     return

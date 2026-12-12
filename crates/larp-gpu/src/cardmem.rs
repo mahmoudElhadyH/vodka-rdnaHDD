@@ -46,6 +46,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
 use crate::hostmem::Pool;
 
 pub(crate) mod placeline;
@@ -193,6 +195,79 @@ fn refresh_look(l: &mut Look) {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// Conservative memory tier for speed-adaptive texture streaming:
+/// 2 = enough RAM, VRAM and title stream-pool headroom; 1 = tight but usable;
+/// 0 = starved or too close to a hard memory limit. Missing measurements fail closed.
+fn stream_prefetch_tier_from_sample(
+    free_ram: u64,
+    free_vram: u64,
+    stream_used: u64,
+    stream_budget: u64,
+    starved: bool,
+    min_free_ram_mb: u64,
+    min_free_vram_mb: u64,
+) -> u8 {
+    const MIB: u64 = 1 << 20;
+    if starved
+        || stream_budget == 0
+        || stream_used.saturating_mul(10) >= stream_budget.saturating_mul(9)
+        || free_ram < 1536 * MIB
+        || free_vram < 768 * MIB
+    {
+        return 0;
+    }
+    if free_ram >= min_free_ram_mb.saturating_mul(MIB)
+        && free_vram >= min_free_vram_mb.saturating_mul(MIB)
+        && stream_used.saturating_mul(5) < stream_budget.saturating_mul(4)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+/// Whether predictive texture-distance expansion is safe this frame.
+/// The caller supplies the title's live streaming-pool counters; host RAM
+/// and adapter memory are sampled here. A missing reading disables expansion.
+pub fn predictive_prefetch_memory_tier(
+    stream_used: u64,
+    stream_budget: u64,
+    starved: bool,
+    min_free_ram_mb: u64,
+    min_free_vram_mb: u64,
+) -> u8 {
+    static LAST: Mutex<(u64, u8)> = Mutex::new((u64::MAX, 0));
+    let frame = crate::frame::current();
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.0 == frame {
+        return last.1;
+    }
+
+    let tier = if let Some(card) = figures() {
+        // SAFETY: MEMORYSTATUSEX is a plain Win32 output structure. Its size is
+        // supplied through dwLength as required by GlobalMemoryStatusEx.
+        let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut memory) } != 0 {
+            stream_prefetch_tier_from_sample(
+                memory.ullAvailPhys,
+                card.budget.saturating_sub(card.used),
+                stream_used,
+                stream_budget,
+                starved,
+                min_free_ram_mb,
+                min_free_vram_mb,
+            )
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    *last = (frame, tier);
+    tier
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -781,6 +856,31 @@ mod tests {
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
         assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
+    }
+
+    #[test]
+    fn predictive_streaming_boost_requires_green_memory_headroom() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(
+            stream_prefetch_tier_from_sample(4096 * MIB, 3072 * MIB, 700, 1000, false, 2048, 1536),
+            2
+        );
+        assert_eq!(
+            stream_prefetch_tier_from_sample(4096 * MIB, 3072 * MIB, 850, 1000, false, 2048, 1536),
+            1
+        );
+        assert_eq!(
+            stream_prefetch_tier_from_sample(4096 * MIB, 3072 * MIB, 950, 1000, false, 2048, 1536),
+            0
+        );
+        assert_eq!(
+            stream_prefetch_tier_from_sample(4096 * MIB, 3072 * MIB, 500, 1000, true, 2048, 1536),
+            0
+        );
+        assert_eq!(
+            stream_prefetch_tier_from_sample(1400 * MIB, 3072 * MIB, 500, 1000, false, 2048, 1536),
+            0
+        );
     }
 
     #[test]
