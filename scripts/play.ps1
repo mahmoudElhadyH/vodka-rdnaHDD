@@ -86,9 +86,14 @@ try {
     # physical-RAM-aware worker policy in control.
     $drive = (Split-Path -Qualifier $Game).TrimEnd(':')
     if ($drive) {
-        $media = Get-Partition -DriveLetter $drive -ErrorAction SilentlyContinue |
+        $disk = Get-Partition -DriveLetter $drive -ErrorAction SilentlyContinue |
             Get-Disk -ErrorAction SilentlyContinue |
-            Select-Object -First 1 -ExpandProperty MediaType
+            Select-Object -First 1
+        # Older Storage cmdlets / drivers may not expose MediaType on MSFT_Disk.
+        # Full mode can still run because its HDD behavior is selected explicitly
+        # through LARP_DSTORAGE_PRIO_HDD; missing metadata must not abort launch.
+        $mediaProperty = if ($disk) { $disk.PSObject.Properties['MediaType'] } else { $null }
+        $media = if ($mediaProperty) { [string]$mediaProperty.Value } else { $null }
         if ($media -eq 'HDD') {
             if ([string]::IsNullOrWhiteSpace($env:LARP_DSTORAGE_PRIO_HDD)) {
                 $env:LARP_DSTORAGE_PRIO_HDD = 'soft'
