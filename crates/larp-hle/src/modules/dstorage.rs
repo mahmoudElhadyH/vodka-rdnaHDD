@@ -1074,7 +1074,7 @@ impl Lanes {
         Some(Job {
             lane: id,
             seq,
-            class: class.saturating_sub(1).min(2) as u8,
+            class: class.min(2) as u8,
             request,
             into,
             staging,
