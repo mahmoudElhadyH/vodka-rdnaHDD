@@ -25,6 +25,7 @@ import {
   runtimeHighlights,
   segmentedTitleControls,
   settingsTabs,
+  storageTabFields,
   sprintModeOptions,
   upscalingTabFields,
   type LaunchFieldMeta,
@@ -2214,6 +2215,30 @@ function drawSettingsTabContent(): void {
     return
   }
 
+  if (settingsTab === 'storage') {
+    host.innerHTML = `
+      <div class="adv-section">
+        <h3 class="adv-section-title">HDD &amp; DirectStorage</h3>
+        <p class="setting-desc">Tune file reads, SSD caching and streaming priority. Auto detects the game drive and uses Hydra-style Soft mode only on a rotational HDD. Changes apply on the next Play launch.</p>
+        <div class="flat-rows">${storageTabFields.slice(0, 5).map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">RAM Read-ahead &amp; HDD Scheduling</h3>
+        <div class="flat-rows">${storageTabFields.slice(5, 10).map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Priority &amp; Background Traffic</h3>
+        <div class="flat-rows">${storageTabFields.slice(10).map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="callout" role="note">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.info}</span>
+          <p class="callout-text">Recommended starting point for a mechanical HDD: Auto mode, Buffered I/O, 2 workers, 16 read-ahead slots × 256 KiB, 512 KiB chunks, and the Hydra 8 MiB / 50 ms Soft background budget. Keep the Cache Directory on your SSD.</p>
+        </div>
+      </div>`
+    return
+  }
+
   if (settingsTab === 'game') {
     host.innerHTML = `
       <div class="flat-rows">
@@ -2919,7 +2944,7 @@ async function refreshReady(): Promise<void> {
   } else if (tab === 'Play') {
     updateFactsBar()
     updateChrome()
-  } else if (tab === 'Settings' && (settingsTab === 'game' || settingsTab === 'advanced')) {
+  } else if (tab === 'Settings' && (settingsTab === 'game' || settingsTab === 'storage' || settingsTab === 'advanced')) {
     drawSettingsTabContent()
     updateChrome()
   } else {
@@ -3196,7 +3221,13 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   if (target instanceof HTMLInputElement) {
     if (target.type === 'checkbox') value = target.checked
     else if (target.type === 'number') value = target.value === '' ? null : target.valueAsNumber
-  } else if (key === 'subrenderWorkers') {
+  } else if (
+    key === 'subrenderWorkers' ||
+    key === 'dstorageReadaheadKb' ||
+    key === 'dstorageChunkKb' ||
+    key === 'dstorageSoftBgConc' ||
+    key === 'dstorageSoftMbPerFrame'
+  ) {
     value = Number(target.value)
   }
   if (
@@ -3300,6 +3331,9 @@ async function resetActiveSettingsTab(): Promise<void> {
   } else if (settingsTab === 'upscaling') {
     tabLabel = 'Upscaling & Frame Gen'
     launchChanged = resetKeys(upscalingTabFields)
+  } else if (settingsTab === 'storage') {
+    tabLabel = 'Storage & Streaming'
+    launchChanged = resetKeys(storageTabFields)
   } else if (settingsTab === 'advanced') {
     tabLabel = 'Advanced'
     const allAdv = [
