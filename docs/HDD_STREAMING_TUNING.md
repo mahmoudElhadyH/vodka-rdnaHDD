@@ -40,3 +40,12 @@ Replace the paths with your actual SSD and game folders. When using `vodka-launc
 - Direct I/O and raw caching are enabled only for detected HDD game files. Direct I/O has a buffered fallback, while raw-cache entries are limited to exact small raw reads and CRC-checked. These paths still need cold/warm in-game validation on each drive and driver.
 - Moving the cache to SSD can improve cache hits and shader/pipeline access, but first-time uncached reads still come from the HDD.
 - Verify improvements with repeatable cold-cache and warm-cache tests. Record HDD active time, read throughput, frame pacing, and time until world geometry appears.
+
+
+## Camera-velocity-aware streaming scheduling
+
+When LARP_DSTORAGE_PRIO_HDD is soft or full, camera-velocity scheduling is enabled by default. Set LARP_CAMERA_VELOCITY_PREFETCH=0 to disable it, or =1 to request it explicitly.
+
+The render thread samples the title's world-space camera position and estimates smoothed camera speed. Submitted DirectStorage reads are classified by source file: core world, roads, navmesh and collision data receive urgent priority; ordinary assets remain normal; audio, movies, animation and speech are treated as background. Background reads are demoted while camera speed reaches 10 m/s, the forward lookahead estimate reaches 4 m, or the pending queue exceeds 64 requests.
+
+This is scheduling of requests the game has already submitted. It does not fabricate asset requests or know the exact future files for a location; the game still decides which assets to stream. The feature preserves the existing decoded cache, raw SSD cache, read-ahead and Direct I/O paths.
