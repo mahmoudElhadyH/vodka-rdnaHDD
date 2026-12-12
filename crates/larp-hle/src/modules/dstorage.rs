@@ -2051,7 +2051,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let direct_owned = entry.direct_reader();
+    let direct_owned = if out.is_empty() { None } else { entry.direct_reader() };
     let owned = if direct_owned.is_none() { entry.reader() } else { None };
     let file = owned.as_ref().unwrap_or(&entry.file);
     let direct_file = direct_owned.as_ref();
