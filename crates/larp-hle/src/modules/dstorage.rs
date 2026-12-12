@@ -940,16 +940,15 @@ impl HddReadAhead {
             return false;
         };
         self.tick = self.tick.wrapping_add(1);
-        let index = self.sequences.iter().position(|slot| slot.cache_id == cache_id)
-            .or_else(|| self.sequences.iter().position(|slot| slot.cache_id == 0))
-            .unwrap_or_else(|| {
-                self.sequences.iter().enumerate().min_by_key(|(_, slot)| slot.last_used)
-                    .map_or(0, |(index, _)| index)
-            });
-        if index == self.sequences.len() {
-            self.sequences.push(HddSequenceSlot { cache_id, last_end: end, streak: 0, last_used: self.tick });
+        let Some(index) = self.sequences.iter().position(|slot| slot.cache_id == cache_id) else {
+            let fresh = HddSequenceSlot { cache_id, last_end: end, streak: 0, last_used: self.tick };
+            if self.sequences.len() < 32 {
+                self.sequences.push(fresh);
+            } else if let Some((index, _)) = self.sequences.iter().enumerate().min_by_key(|(_, slot)| slot.last_used) {
+                self.sequences[index] = fresh;
+            }
             return false;
-        }
+        };
         let slot = &mut self.sequences[index];
         let adjacent_forward = offset >= slot.last_end && offset.saturating_sub(slot.last_end) <= 32 * 1024;
         slot.streak = if adjacent_forward { slot.streak.saturating_add(1) } else { 0 };
@@ -965,6 +964,7 @@ impl HddReadAhead {
         cache_id: u64,
         base: u64,
         mut raw_read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+        keep_on_ssd: impl FnOnce(&[u8]),
     ) -> std::io::Result<usize> {
         if cache_id == 0 {
             return Ok(0);
@@ -996,6 +996,7 @@ impl HddReadAhead {
         if filled == 0 {
             return Ok(0);
         }
+        keep_on_ssd(&data[..filled]);
         slot.cache_id = cache_id;
         slot.base = base;
         slot.valid_len = filled;
@@ -2771,6 +2772,42 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     })
 }
 
+/// Serve a raw HDD range from a previously predicted aligned SSD block.
+/// The key includes the archive identity, block offset and block length; a
+/// subrange can therefore hit even when the title's current request is smaller.
+fn read_prefetched_raw_blocks(file: &store::FileId, offset: u64, out: &mut [u8]) -> bool {
+    let block_bytes = hdd_read_ahead_block_bytes();
+    if block_bytes == 0 || block_bytes > (256 << 10) || out.is_empty() {
+        return false;
+    }
+    let end = match offset.checked_add(out.len() as u64) {
+        Some(end) if end <= file.size() => end,
+        _ => return false,
+    };
+    let mut cursor = offset;
+    while cursor < end {
+        let base = cursor / block_bytes as u64 * block_bytes as u64;
+        let expected = file.size().saturating_sub(base).min(block_bytes as u64) as u32;
+        let Some(stored) = store::raw_block(file, base, expected) else {
+            return false;
+        };
+        let bytes = stored.bytes();
+        if bytes.len() != expected as usize {
+            return false;
+        }
+        let within = (cursor - base) as usize;
+        let count = (bytes.len() - within).min((end - cursor) as usize);
+        if count == 0 {
+            return false;
+        }
+        let destination = (cursor - offset) as usize;
+        out[destination..destination + count].copy_from_slice(&bytes[within..within + count]);
+        stats::ssd_cache_hit(count);
+        cursor += count as u64;
+    }
+    true
+}
+
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
@@ -2779,6 +2816,14 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    if entry.is_hdd
+        && request.options & (ZLIB | BCPACK) == 0
+        && raw_hdd_cache_requested()
+        && let Some(file_id) = entry.id.as_ref()
+        && read_prefetched_raw_blocks(file_id, request.offset, out)
+    {
+        return Ok(());
+    }
     let direct_owned = if out.is_empty() { None } else { entry.direct_reader() };
     let owned = if direct_owned.is_none() { entry.reader() } else { None };
     let file = owned.as_ref().unwrap_or(&entry.file);
@@ -2876,7 +2921,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if result.is_ok() && predictive_sequence && !out.is_empty() {
         let block_bytes = hdd_read_ahead_block_bytes() as u64;
         let end = request.offset.saturating_add(out.len() as u64);
-        let next_base = end.saturating_add(block_bytes - 1) / block_bytes * block_bytes;
+        let last_page = end.saturating_sub(1) & HDD_READAHEAD_ALIGN_MASK;
+        let next_base = last_page.saturating_add(block_bytes);
         let already_waiting = hdd_arbiter().has_higher_waiter(0);
         if next_base > request.offset && !already_waiting {
             let arbiter = hdd_arbiter();
@@ -2884,9 +2930,18 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             let prefetched = hdd_read_ahead()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .prefetch_block(entry.cache_id, next_base, |buffer, at| {
-                    read_file_once(entry, file, direct_file, buffer, at)
-                });
+                .prefetch_block(
+                    entry.cache_id,
+                    next_base,
+                    |buffer, at| read_file_once(entry, file, direct_file, buffer, at),
+                    |bytes| {
+                        if raw_hdd_cache_requested()
+                            && let Some(file_id) = entry.id.as_ref()
+                        {
+                            store::keep_raw_block(file_id, next_base, bytes);
+                        }
+                    },
+                );
             if let Ok(bytes) = prefetched {
                 if bytes > 0 {
                     arbiter.advance_head(entry.cache_id, next_base.saturating_add(bytes as u64));

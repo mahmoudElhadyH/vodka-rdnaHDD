@@ -493,6 +493,10 @@ pub(crate) struct FileId {
 }
 
 impl FileId {
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();
@@ -525,6 +529,57 @@ impl Hash for Key {
             state.write_u64(u64::from_le_bytes(chunk.try_into().unwrap_or_default()));
         }
     }
+}
+
+/// Look up a predicted raw block by its archive identity and aligned range.
+pub(crate) fn raw_block(file: &FileId, offset: u64, size: u32) -> Option<Stored> {
+    if size == 0 || size > RAW_HDD_CACHE_MAX_BYTES {
+        return None;
+    }
+    let request = Request {
+        options: 0,
+        destination: std::ptr::null_mut(),
+        _page_offset: 0,
+        destination_size: size,
+        source: std::ptr::null(),
+        offset,
+        source_size: size,
+        intermediate_size: 0,
+        tag: 0,
+        name: std::ptr::null(),
+    };
+    wanted(&request, Some(file), true)?.get()
+}
+
+/// Persist the exact bytes read ahead for a future subrange hit from the SSD.
+pub(crate) fn keep_raw_block(file: &FileId, offset: u64, bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > RAW_HDD_CACHE_MAX_BYTES as usize {
+        return false;
+    }
+    let size = bytes.len() as u32;
+    let request = Request {
+        options: 0,
+        destination: std::ptr::null_mut(),
+        _page_offset: 0,
+        destination_size: size,
+        source: std::ptr::null(),
+        offset,
+        source_size: size,
+        intermediate_size: 0,
+        tag: 0,
+        name: std::ptr::null(),
+    };
+    let Some(wanted) = wanted(&request, Some(file), true) else {
+        return false;
+    };
+    if wanted.is_indexed() {
+        return false;
+    }
+    let Some(kept) = wanted.keep(bytes) else {
+        return false;
+    };
+    wanted.put(kept);
+    true
 }
 
 impl Key {
