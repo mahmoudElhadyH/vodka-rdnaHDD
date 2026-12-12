@@ -1,9 +1,10 @@
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -267,6 +268,18 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_DSTORAGE_PRIO_HDD",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_DSTORAGE_IO",
+    "LARP_DSTORAGE_RAW_CACHE",
+    "LARP_DSTORAGE_READAHEAD",
+    "LARP_DSTORAGE_READAHEAD_SLOTS",
+    "LARP_DSTORAGE_READAHEAD_KB",
+    "LARP_DSTORAGE_CHUNK_KB",
+    "LARP_DSTORAGE_WORLD_PRIORITY",
+    "LARP_DSTORAGE_SOFT_BG_CONC",
+    "LARP_DSTORAGE_SOFT_MB_PER_FRAME",
+    "LARP_CAMERA_VELOCITY_PREFETCH",
     "LARP_SKIP_INTRO",
 ];
 
@@ -279,6 +292,50 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .iter()
             .filter_map(|def| def.env)
             .any(|key| key.eq_ignore_ascii_case(upper_name))
+}
+
+/// Returns whether the game folder is on a rotational HDD. Unknown and
+/// unsupported media are deliberately left to the upstream worker policy.
+fn query_rotational_game_drive(game_dir: &Path) -> Option<bool> {
+    let path = game_dir.to_string_lossy();
+    let bytes = path.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let letter = (bytes[0] as char).to_ascii_uppercase();
+    let script = format!(
+        "$disk = Get-Partition -DriveLetter '{letter}' -ErrorAction Stop | Get-Disk -ErrorAction Stop | Select-Object -First 1; \
+         if ($null -eq $disk) {{ 'UNKNOWN' }} \
+         elseif ($disk.MediaType -eq 'HDD') {{ 'HDD' }} \
+         elseif ($disk.MediaType -eq 'SSD') {{ 'SSD' }} \
+         else {{ 'UNKNOWN' }}"
+    );
+    let output = command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    match String::from_utf8_lossy(&output.stdout).trim().to_ascii_uppercase().as_str() {
+        "HDD" => Some(true),
+        "SSD" => Some(false),
+        _ => None,
+    }
+}
+
+fn rotational_game_drive(game_dir: &Path) -> Option<bool> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<bool>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(found) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(game_dir) {
+        return *found;
+    }
+    let found = query_rotational_game_drive(game_dir);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(game_dir.to_owned(), found);
+    found
 }
 
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
@@ -315,6 +372,43 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
         .env("LARP_CACHE_DIR", &paths.cache_dir);
+    if kind == Kind::Play {
+        let rotational = rotational_game_drive(&paths.game_dir);
+        let storage = &config.launch;
+        let effective_mode = match storage.dstorage_hdd_mode.as_str() {
+            "off" => None,
+            "soft" => Some("soft"),
+            "full" => Some("full"),
+            // Auto is deliberately conservative: enable the HDD scheduler only
+            // when Windows positively identifies the game volume as rotational.
+            _ if rotational == Some(true) => Some("soft"),
+            _ => None,
+        };
+
+        if let Some(mode) = effective_mode {
+            child.env("LARP_DSTORAGE_PRIO_HDD", mode);
+            if let Some(workers) = storage.dstorage_workers {
+                child.env("LARP_DSTORAGE_WORKERS", workers.to_string());
+            } else if mode == "soft" {
+                child.env("LARP_DSTORAGE_WORKERS", "2");
+            }
+            child
+                .env("LARP_DSTORAGE_IO", &storage.dstorage_io)
+                .env("LARP_DSTORAGE_RAW_CACHE", if storage.dstorage_raw_cache { "1" } else { "0" })
+                .env("LARP_DSTORAGE_READAHEAD", if storage.dstorage_readahead { "1" } else { "0" })
+                .env("LARP_DSTORAGE_READAHEAD_SLOTS", storage.dstorage_readahead_slots.to_string())
+                .env("LARP_DSTORAGE_READAHEAD_KB", storage.dstorage_readahead_kb.to_string())
+                .env("LARP_DSTORAGE_CHUNK_KB", storage.dstorage_chunk_kb.to_string())
+                .env("LARP_DSTORAGE_WORLD_PRIORITY", if storage.dstorage_world_priority { "1" } else { "0" })
+                .env("LARP_CAMERA_VELOCITY_PREFETCH", if storage.dstorage_camera_prefetch { "1" } else { "0" });
+
+            if mode == "soft" {
+                child
+                    .env("LARP_DSTORAGE_SOFT_BG_CONC", storage.dstorage_soft_bg_conc.to_string())
+                    .env("LARP_DSTORAGE_SOFT_MB_PER_FRAME", storage.dstorage_soft_mb_per_frame.to_string());
+            }
+        }
+    }
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
         if !paths.shader_replace.is_dir() {
             anyhow::bail!(
@@ -1364,6 +1458,18 @@ mod tests {
         launch.mip_bias = Some(-0.5);
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
+        launch.dstorage_hdd_mode = "soft".into();
+        launch.dstorage_workers = Some(6);
+        launch.dstorage_io = "direct".into();
+        launch.dstorage_raw_cache = false;
+        launch.dstorage_readahead = false;
+        launch.dstorage_readahead_slots = 8;
+        launch.dstorage_readahead_kb = 128;
+        launch.dstorage_chunk_kb = 1024;
+        launch.dstorage_camera_prefetch = false;
+        launch.dstorage_world_priority = false;
+        launch.dstorage_soft_bg_conc = 3;
+        launch.dstorage_soft_mb_per_frame = 16;
         fs::create_dir_all(root.join("shader-replace")).unwrap();
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
@@ -1372,9 +1478,40 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_KEPT_MIPS_MB", "LARP_DSTORAGE_CACHE_GB"] {
+        for key in [
+            "LARP_RESOLUTION",
+            "LARP_NO_TEARING",
+            "LARP_MIP_BIAS",
+            "LARP_KEPT_MIPS_MB",
+            "LARP_DSTORAGE_CACHE_GB",
+            "LARP_DSTORAGE_PRIO_HDD",
+            "LARP_DSTORAGE_WORKERS",
+            "LARP_DSTORAGE_IO",
+            "LARP_DSTORAGE_RAW_CACHE",
+            "LARP_DSTORAGE_READAHEAD",
+            "LARP_DSTORAGE_READAHEAD_SLOTS",
+            "LARP_DSTORAGE_READAHEAD_KB",
+            "LARP_DSTORAGE_CHUNK_KB",
+            "LARP_DSTORAGE_WORLD_PRIORITY",
+            "LARP_DSTORAGE_SOFT_BG_CONC",
+            "LARP_DSTORAGE_SOFT_MB_PER_FRAME",
+            "LARP_CAMERA_VELOCITY_PREFETCH",
+        ] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
+        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_PRIO_HDD")], Some(std::ffi::OsStr::new("soft")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_WORKERS")], Some(std::ffi::OsStr::new("6")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_IO")], Some(std::ffi::OsStr::new("direct")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_RAW_CACHE")], Some(std::ffi::OsStr::new("0")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_READAHEAD")], Some(std::ffi::OsStr::new("0")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_READAHEAD_SLOTS")], Some(std::ffi::OsStr::new("8")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_READAHEAD_KB")], Some(std::ffi::OsStr::new("128")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_CHUNK_KB")], Some(std::ffi::OsStr::new("1024")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_WORLD_PRIORITY")], Some(std::ffi::OsStr::new("0")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_CAMERA_VELOCITY_PREFETCH")], Some(std::ffi::OsStr::new("0")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_SOFT_BG_CONC")], Some(std::ffi::OsStr::new("3")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_DSTORAGE_SOFT_MB_PER_FRAME")], Some(std::ffi::OsStr::new("16")));
         for key in &set {
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
         }
@@ -1389,6 +1526,7 @@ mod tests {
             "LARP_SLFG_NO_CAMERA",
             "LARP_SHADER_OPT",
             "LARP_NO_MODS",
+            "LARP_DSTORAGE_WORKERS",
         ] {
             assert!(!is_managed_larp_env(key), "{key} is a user override and must not be cleared");
         }

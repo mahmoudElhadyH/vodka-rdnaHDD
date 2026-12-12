@@ -30,6 +30,7 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -157,7 +158,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id));
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id, &name));
     put(out, file)
 }
 
@@ -269,24 +270,388 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HddPrioMode {
+    Off,
+    Soft,
+    Full,
+}
+
+impl HddPrioMode {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "full") => Self::Full,
+            Some("soft" | "2" | "on" | "true") => Self::Soft,
+            _ => Self::Off,
+        }
+    }
+
+    const fn is_on(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    const fn readahead_for(self, soft_eligible: bool) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Soft => soft_eligible,
+            Self::Off => false,
+        }
+    }
+}
+
+fn hdd_prio_mode() -> HddPrioMode {
+    static MODE: OnceLock<HddPrioMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = HddPrioMode::parse(
+            std::env::var("LARP_DSTORAGE_PRIO_HDD").ok().as_deref(),
+        );
+        match mode {
+            HddPrioMode::Full => tracing::info!(
+                "dstorage: Full HDD streaming enabled (global 256 KiB read-ahead, Direct I/O when supported, raw SSD cache)"
+            ),
+            HddPrioMode::Soft => tracing::info!(
+                "dstorage: Soft HDD streaming enabled (.ttpf/levels.rpf read-ahead, below-normal workers)"
+            ),
+            HddPrioMode::Off => {}
+        }
+        mode
+    })
+}
+
+fn hdd_priority_enabled() -> bool {
+    hdd_prio_mode().is_on()
+}
+
+/// Soft-mode limits for non-urgent DirectStorage work, matching Hydra's
+/// conservative HDD policy. Urgent world/collision requests are not throttled.
+fn soft_bg_concurrency() -> usize {
+    static CONCURRENCY: OnceLock<usize> = OnceLock::new();
+    *CONCURRENCY.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_SOFT_BG_CONC")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map_or(2, |value| value.clamp(1, 8))
+    })
+}
+
+fn soft_bg_bytes_per_window() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_SOFT_MB_PER_FRAME")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map_or(8 << 20, |mb| mb.clamp(1, 128) << 20)
+    })
+}
+
+const SOFT_BG_WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether the bounded HDD RAM read-ahead window is active.
+fn hdd_read_ahead_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_READAHEAD")
+            .ok()
+            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .unwrap_or(true)
+    })
+}
+
+fn hdd_read_ahead_slots() -> usize {
+    static SLOTS: OnceLock<usize> = OnceLock::new();
+    *SLOTS.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_READAHEAD_SLOTS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map_or(16, |value| value.clamp(1, 64))
+    })
+}
+
+fn hdd_read_ahead_block_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_READAHEAD_KB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map_or(256, |value| value.clamp(64, 1024))
+            .saturating_mul(1024)
+    })
+}
+
+fn hdd_read_ahead_max_request() -> usize {
+    (hdd_read_ahead_block_bytes() / 2).max(4096)
+}
+
+fn hdd_preempt_chunk_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_CHUNK_KB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map_or(512, |value| value.clamp(64, 4096))
+            .saturating_mul(1024)
+    })
+}
+
+fn world_priority_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_WORLD_PRIORITY")
+            .ok()
+            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .unwrap_or_else(hdd_priority_enabled)
+    })
+}
+
+/// Camera-velocity-aware streaming scheduling. Automatically follows the HDD mode
+/// unless explicitly overridden with LARP_CAMERA_VELOCITY_PREFETCH=0|1.
+pub fn camera_velocity_prefetch_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = match std::env::var("LARP_CAMERA_VELOCITY_PREFETCH") {
+            Ok(value) if matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => false,
+            Ok(value) if matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") => true,
+            _ => hdd_priority_enabled(),
+        };
+        if enabled {
+            tracing::info!(
+                "dstorage: camera-velocity-aware streaming scheduling enabled (world/collision priority; background-media throttling while moving)"
+            );
+        }
+        enabled
+    })
+}
+
+#[derive(Default)]
+struct CameraVelocityTracker {
+    previous_position: Option<[f32; 3]>,
+    previous_at: Option<Instant>,
+    velocity_ema: [f32; 3],
+}
+
+static CAMERA_SPEED_BITS: AtomicU32 = AtomicU32::new(0);
+static CAMERA_LOOKAHEAD_BITS: AtomicU32 = AtomicU32::new(0);
+
+impl CameraVelocityTracker {
+    const TELEPORT_DISTANCE_M: f32 = 150.0;
+    const EMA_ALPHA: f32 = 0.35;
+    const MIN_SPEED_MPS: f32 = 8.0;
+    const LOOKAHEAD_SECONDS: f32 = 2.0;
+    const MAX_LOOKAHEAD_M: f32 = 110.0;
+
+    fn update(&mut self, position: [f32; 3], now: Instant) -> (f32, f32) {
+        let Some(previous) = self.previous_position else {
+            self.previous_position = Some(position);
+            self.previous_at = Some(now);
+            return (0.0, 0.0);
+        };
+        let Some(previous_at) = self.previous_at else {
+            self.previous_position = Some(position);
+            self.previous_at = Some(now);
+            return (0.0, 0.0);
+        };
+
+        let dx = position[0] - previous[0];
+        let dy = position[1] - previous[1];
+        let dz = position[2] - previous[2];
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+        let dt = now.duration_since(previous_at).as_secs_f32();
+        self.previous_position = Some(position);
+        self.previous_at = Some(now);
+
+        if !dt.is_finite() || dt <= 1.0e-4 || dt > 1.0 || distance > Self::TELEPORT_DISTANCE_M {
+            self.velocity_ema = [0.0; 3];
+            return (0.0, 0.0);
+        }
+
+        let alpha = Self::EMA_ALPHA;
+        let retain = 1.0 - alpha;
+        let raw = [dx / dt, dy / dt, dz / dt];
+        for (ema, sample) in self.velocity_ema.iter_mut().zip(raw) {
+            *ema = alpha * sample + retain * *ema;
+        }
+        let speed = (self.velocity_ema[0] * self.velocity_ema[0]
+            + self.velocity_ema[1] * self.velocity_ema[1]
+            + self.velocity_ema[2] * self.velocity_ema[2])
+            .sqrt();
+        let lookahead = if speed < Self::MIN_SPEED_MPS {
+            0.0
+        } else {
+            ((speed - Self::MIN_SPEED_MPS) * Self::LOOKAHEAD_SECONDS)
+                .clamp(0.0, Self::MAX_LOOKAHEAD_M)
+        };
+        (speed, lookahead)
+    }
+}
+
+/// Called from the title's render-thread frame hook with the world-space camera position.
+pub fn update_camera_position(position: [f32; 3]) {
+    if !camera_velocity_prefetch_enabled() || !position.iter().all(|v| v.is_finite()) {
+        return;
+    }
+
+    static TRACKER: OnceLock<Mutex<CameraVelocityTracker>> = OnceLock::new();
+    let now = Instant::now();
+    let Ok(mut tracker) = TRACKER.get_or_init(|| Mutex::new(CameraVelocityTracker::default())).try_lock() else {
+        return;
+    };
+    let (speed, lookahead) = tracker.update(position, now);
+    CAMERA_SPEED_BITS.store(speed.to_bits(), Ordering::Relaxed);
+    CAMERA_LOOKAHEAD_BITS.store(lookahead.to_bits(), Ordering::Relaxed);
+}
+
+fn camera_speed_mps() -> f32 {
+    f32::from_bits(CAMERA_SPEED_BITS.load(Ordering::Relaxed))
+}
+
+fn camera_lookahead_m() -> f32 {
+    f32::from_bits(CAMERA_LOOKAHEAD_BITS.load(Ordering::Relaxed))
+}
+
+/// File classes used to schedule submitted DirectStorage requests:
+/// 0 = background media, 1 = normal assets, 2 = urgent world/collision data.
+fn stream_class_for_path(path: &str) -> u8 {
+    let lower = path.to_ascii_lowercase();
+    let file = lower.rsplit(['\\', '/']).next().unwrap_or("");
+
+    let background = file == "audio.rpf"
+        || (file.starts_with("sfx") && file.ends_with(".rpf"))
+        || file == "movies.rpf"
+        || file.starts_with("anim")
+        || file.starts_with("cutscene")
+        || file.starts_with("speech")
+        || file.starts_with("radio");
+    if background {
+        return 0;
+    }
+
+    let core_world = matches!(
+        file,
+        "levels.rpf" | "navmeshes.rpf" | "data.rpf" | "packs.rpf" | "script.rpf" | "common.rpf"
+    ) || file.ends_with("_script.rpf");
+    let collision_or_roads = lower.contains("\\collision\\")
+        || lower.contains("/collision/")
+        || lower.contains("\\bounds\\")
+        || lower.contains("/bounds/")
+        || lower.contains("\\physics\\")
+        || lower.contains("/physics/")
+        || lower.contains("\\navmesh\\")
+        || lower.contains("/navmesh/")
+        || lower.contains("\\roads\\")
+        || lower.contains("/roads/")
+        || file.starts_with("col_")
+        || file.contains("_col_")
+        || file.contains("_col.")
+        || file.ends_with(".ybn")
+        || file.ends_with(".ybd")
+        || file.ends_with(".ynv")
+        || file.ends_with(".ynd");
+
+    if core_world || collision_or_roads { 2 } else { 1 }
+}
+
+/// Effective class for a request. Background traffic is demoted while the camera
+/// is moving quickly or the queue is backed up; unknown requests keep their queue class.
+fn effective_request_class(
+    lane_class: usize,
+    stream_class: Option<u8>,
+    world_priority: bool,
+    camera_prefetch: bool,
+    speed_mps: f32,
+    lookahead_m: f32,
+    pending: usize,
+) -> usize {
+    match stream_class {
+        Some(2) if world_priority => 3,
+        Some(2) => 1,
+        Some(0) if !camera_prefetch => 0,
+        Some(0) if speed_mps >= 10.0 || lookahead_m >= 4.0 || pending > 64 => 0,
+        Some(0 | 1) => 1,
+        _ => lane_class.min(3),
+    }
+}
+
+fn is_soft_readahead_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let file = lower.rsplit(['\\', '/']).next().unwrap_or("");
+    file.ends_with(".ttpf") || file == "levels.rpf"
+}
+
+/// Direct I/O is opt-in: ordinary buffered handles remain the default on HDD,
+/// matching Hydra's default and avoiding unnecessary NO_BUFFERING constraints.
+fn direct_io_requested() -> bool {
+    matches!(
+        std::env::var("LARP_DSTORAGE_IO").ok().map(|value| value.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes" | "direct")
+    )
+}
+
+fn raw_hdd_cache_requested() -> bool {
+    match std::env::var("LARP_DSTORAGE_RAW_CACHE") {
+        Ok(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        ),
+        Err(_) => hdd_prio_mode() == HddPrioMode::Full,
+    }
+}
+
 struct File {
     file: std::fs::File,
-    /// Per-worker reopened handles so concurrent `seek_read` calls don't
-    /// serialize on Windows' kernel `FILE_OBJECT` lock (#3951, ~4x faster).
+    /// Reopened buffered handles, one per worker.
     readers: Mutex<Vec<std::fs::File>>,
     no_readers: AtomicBool,
+    /// Reopened FILE_FLAG_NO_BUFFERING handles, one per worker.
+    direct_readers: Mutex<Vec<std::fs::File>>,
+    no_direct_readers: AtomicBool,
+    /// Once the drive rejects Direct I/O, keep using the buffered path for this file.
+    direct_io_disabled: AtomicBool,
+    direct_io: bool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// Stable path identity used by the HDD arbiter and its small read-ahead cache.
+    cache_id: u64,
+    /// Enabled only when the launcher identifies the game volume as a rotational HDD.
+    is_hdd: bool,
+    /// Per-file streaming priority inferred once when DirectStorage opens the source.
+    stream_class: u8,
+    /// Hydra Soft mode limits read-ahead to these archive types.
+    soft_readahead: bool,
 }
 
 impl File {
-    fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
+    fn new(file: std::fs::File, id: Option<store::FileId>, name: &str) -> Self {
+        let cache_id = id.as_ref().map_or(0, store::FileId::cache_id);
+        let is_hdd = hdd_priority_enabled();
         Self {
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
+            direct_readers: Mutex::new(Vec::new()),
+            no_direct_readers: AtomicBool::new(false),
+            direct_io_disabled: AtomicBool::new(false),
+            direct_io: is_hdd && direct_io_requested(),
             id,
+            cache_id,
+            is_hdd,
+            stream_class: stream_class_for_path(name),
+            soft_readahead: is_soft_readahead_path(name),
+        }
+    }
+
+    fn reopen_with_flags(&self, flags: u32) -> Option<std::fs::File> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        // SAFETY: self.file is an open handle; ReOpenFile returns a new owned handle.
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, flags) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            // SAFETY: freshly opened handle owned exclusively by this File.
+            Some(unsafe { std::fs::File::from_raw_handle(handle) })
         }
     }
 
@@ -297,21 +662,357 @@ impl File {
         if self.no_readers.load(Ordering::Relaxed) {
             return None;
         }
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
-        const GENERIC_READ: u32 = 0x8000_0000;
-        // SAFETY: `self.file` is an open handle; the reopened handle is owned by us.
-        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            if !self.no_readers.swap(true, Ordering::Relaxed) {
-                tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: ReOpenFile failed; using shared handle");
+        match self.reopen_with_flags(0) {
+            Some(reader) => Some(reader),
+            None => {
+                if !self.no_readers.swap(true, Ordering::Relaxed) {
+                    tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: ReOpenFile failed; using shared handle");
+                }
+                None
             }
+        }
+    }
+
+    fn direct_reader(&self) -> Option<std::fs::File> {
+        if !self.direct_io || self.direct_io_disabled.load(Ordering::Acquire) {
             return None;
         }
-        // SAFETY: freshly opened handle owned exclusively by this `File`.
-        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+        if let Some(reader) = self.direct_readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(reader);
+        }
+        if self.no_direct_readers.load(Ordering::Relaxed) {
+            return None;
+        }
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+        match self.reopen_with_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING) {
+            Some(reader) => Some(reader),
+            None => {
+                self.no_direct_readers.store(true, Ordering::Release);
+                if !self.direct_io_disabled.swap(true, Ordering::AcqRel) {
+                    tracing::warn!(error = %std::io::Error::last_os_error(), "dstorage: Direct I/O handle unavailable; falling back to buffered reads");
+                }
+                None
+            }
+        }
     }
+}
+
+const HDD_READAHEAD_ALIGN_MASK: u64 = !4095u64;
+
+#[inline]
+fn hdd_chunk_len(remaining: usize, direct_io: bool) -> usize {
+    let configured = hdd_preempt_chunk_bytes();
+    // Leave one sector of headroom for an unaligned 4 KiB Direct I/O read.
+    let direct_cap = DIRECT_IO_MAX_READ.saturating_sub(DIRECT_IO_SECTOR);
+    let cap = if direct_io { configured.min(direct_cap) } else { configured };
+    remaining.min(cap)
+}
+
+thread_local! {
+    /// Priority class of the DirectStorage job currently running on this worker:
+    /// 0 = low, 1 = normal, 2 = high/realtime.
+    static CURRENT_JOB_CLASS: std::cell::Cell<u8> = const { std::cell::Cell::new(2) };
+}
+
+fn current_job_class() -> u8 {
+    CURRENT_JOB_CLASS.with(std::cell::Cell::get)
+}
+
+struct JobClassGuard(u8);
+
+impl JobClassGuard {
+    fn enter(class: u8) -> Self {
+        Self(CURRENT_JOB_CLASS.with(|current| current.replace(class)))
+    }
+}
+
+impl Drop for JobClassGuard {
+    fn drop(&mut self) {
+        CURRENT_JOB_CLASS.with(|current| current.set(self.0));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HddWaiter {
+    class: u8,
+    file_id: u64,
+    offset: u64,
+    waiter_id: u64,
+}
+
+struct HddArbiterState {
+    busy: bool,
+    granted: Option<u64>,
+    next_waiter_id: u64,
+    last_file_id: u64,
+    last_offset: u64,
+    waiters: Vec<HddWaiter>,
+}
+
+impl HddArbiterState {
+    fn new() -> Self {
+        Self {
+            busy: false,
+            granted: None,
+            next_waiter_id: 1,
+            last_file_id: 0,
+            last_offset: 0,
+            waiters: Vec::new(),
+        }
+    }
+
+    /// Highest request class wins; ties follow a C-LOOK sweep over the current file.
+    fn waiter_sort_key(&self, waiter: &HddWaiter) -> (std::cmp::Reverse<u8>, u8, u64, u64, u64) {
+        let same_file = self.last_file_id != 0 && waiter.file_id == self.last_file_id;
+        let (sweep_tier, file_group) = if same_file && waiter.offset >= self.last_offset {
+            (0u8, 0u64)
+        } else if same_file {
+            (1u8, 0u64)
+        } else {
+            (2u8, waiter.file_id)
+        };
+        (
+            std::cmp::Reverse(waiter.class),
+            sweep_tier,
+            file_group,
+            waiter.offset,
+            waiter.waiter_id,
+        )
+    }
+}
+
+struct HddArbiter {
+    state: Mutex<HddArbiterState>,
+    cv: Condvar,
+}
+
+struct HddArbiterGuard {
+    arbiter: &'static HddArbiter,
+}
+
+impl HddArbiter {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(HddArbiterState::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire(&'static self, class: u8, file_id: u64, offset: u64) -> HddArbiterGuard {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.busy && state.granted.is_none() && state.waiters.is_empty() {
+            state.busy = true;
+            if file_id != 0 {
+                state.last_file_id = file_id;
+            }
+            state.last_offset = offset;
+            return HddArbiterGuard { arbiter: self };
+        }
+        let waiter_id = state.next_waiter_id;
+        state.next_waiter_id = state.next_waiter_id.wrapping_add(1).max(1);
+        state.waiters.push(HddWaiter { class, file_id, offset, waiter_id });
+        while state.granted != Some(waiter_id) {
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.granted = None;
+        if file_id != 0 {
+            state.last_file_id = file_id;
+        }
+        state.last_offset = offset;
+        HddArbiterGuard { arbiter: self }
+    }
+
+    fn advance_head(&self, file_id: u64, new_offset: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if file_id != 0 {
+            state.last_file_id = file_id;
+        }
+        state.last_offset = new_offset;
+    }
+
+    fn has_higher_waiter(&self, class: u8) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiters
+            .iter()
+            .any(|waiter| waiter.class > class)
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.waiters.is_empty() {
+            state.busy = false;
+            state.granted = None;
+            return;
+        }
+        let best = (0..state.waiters.len())
+            .min_by_key(|&index| state.waiter_sort_key(&state.waiters[index]))
+            .unwrap_or(0);
+        let winner = state.waiters.swap_remove(best);
+        state.busy = true;
+        state.granted = Some(winner.waiter_id);
+        self.cv.notify_all();
+    }
+}
+
+impl Drop for HddArbiterGuard {
+    fn drop(&mut self) {
+        self.arbiter.release();
+    }
+}
+
+fn hdd_arbiter() -> &'static HddArbiter {
+    static ARBITER: OnceLock<HddArbiter> = OnceLock::new();
+    ARBITER.get_or_init(HddArbiter::new)
+}
+
+struct HddReadAheadSlot {
+    cache_id: u64,
+    base: u64,
+    valid_len: usize,
+    eof: bool,
+    last_used: u64,
+    data: Option<Box<[u8]>>,
+}
+
+impl HddReadAheadSlot {
+    fn empty() -> Self {
+        Self {
+            cache_id: 0,
+            base: 0,
+            valid_len: 0,
+            eof: false,
+            last_used: 0,
+            data: None,
+        }
+    }
+}
+
+struct HddReadAhead {
+    slots: Vec<HddReadAheadSlot>,
+    tick: u64,
+}
+
+impl HddReadAhead {
+    fn new() -> Self {
+        Self {
+            slots: (0..hdd_read_ahead_slots()).map(|_| HddReadAheadSlot::empty()).collect(),
+            tick: 0,
+        }
+    }
+
+    fn try_read_cached(&mut self, cache_id: u64, offset: u64, out: &mut [u8]) -> Option<usize> {
+        if out.is_empty() {
+            return Some(0);
+        }
+        if cache_id == 0 || out.len() > hdd_read_ahead_max_request() {
+            return None;
+        }
+        let req_end = offset.checked_add(out.len() as u64)?;
+        for slot in &mut self.slots {
+            if slot.cache_id != cache_id || (slot.valid_len == 0 && !slot.eof) || offset < slot.base {
+                continue;
+            }
+            let slot_end = slot.base.saturating_add(slot.valid_len as u64);
+            if req_end <= slot_end {
+                self.tick = self.tick.wrapping_add(1);
+                slot.last_used = self.tick;
+                let relative = (offset - slot.base) as usize;
+                let data = slot.data.as_deref().expect("valid read-ahead slot has data");
+                out.copy_from_slice(&data[relative..relative + out.len()]);
+                return Some(out.len());
+            }
+            if slot.eof {
+                self.tick = self.tick.wrapping_add(1);
+                slot.last_used = self.tick;
+                if offset >= slot_end {
+                    return Some(0);
+                }
+                let relative = (offset - slot.base) as usize;
+                let count = (slot.valid_len - relative).min(out.len());
+                let data = slot.data.as_deref().expect("valid read-ahead slot has data");
+                out[..count].copy_from_slice(&data[relative..relative + count]);
+                return Some(count);
+            }
+        }
+        None
+    }
+
+    fn read_through(
+        &mut self,
+        cache_id: u64,
+        offset: u64,
+        out: &mut [u8],
+        mut raw_read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if cache_id == 0 || out.len() > hdd_read_ahead_max_request() || offset.checked_add(out.len() as u64).is_none() {
+            return raw_read(out, offset);
+        }
+        if let Some(count) = self.try_read_cached(cache_id, offset, out) {
+            return Ok(count);
+        }
+        let base = offset & HDD_READAHEAD_ALIGN_MASK;
+        let block_bytes = hdd_read_ahead_block_bytes();
+        if base.checked_add(block_bytes as u64).is_none() {
+            return raw_read(out, offset);
+        }
+        let relative = (offset - base) as usize;
+        let victim = self
+            .slots
+            .iter()
+            .position(|slot| slot.cache_id == cache_id && slot.base == base)
+            .or_else(|| self.slots.iter().position(|slot| slot.valid_len == 0 && !slot.eof))
+            .unwrap_or_else(|| {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, slot)| slot.last_used)
+                    .map_or(0, |(index, _)| index)
+            });
+        let slot = &mut self.slots[victim];
+        slot.cache_id = 0;
+        slot.valid_len = 0;
+        slot.eof = false;
+        let data = slot
+            .data
+            .get_or_insert_with(|| vec![0u8; block_bytes].into_boxed_slice());
+        let mut filled = 0usize;
+        let mut hit_eof = false;
+        while filled < block_bytes {
+            match raw_read(&mut data[filled..], base + filled as u64) {
+                Ok(0) => {
+                    hit_eof = true;
+                    break;
+                }
+                Ok(count) => filled += count,
+                Err(error) => return Err(error),
+            }
+        }
+        if filled == 0 {
+            return Ok(0);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        slot.cache_id = cache_id;
+        slot.base = base;
+        slot.valid_len = filled;
+        slot.eof = hit_eof;
+        slot.last_used = self.tick;
+        let available = filled.saturating_sub(relative);
+        let count = available.min(out.len());
+        if count > 0 {
+            out[..count].copy_from_slice(&data[relative..relative + count]);
+        }
+        Ok(count)
+    }
+}
+
+fn hdd_read_ahead() -> &'static Mutex<HddReadAhead> {
+    static READ_AHEAD: OnceLock<Mutex<HddReadAhead>> = OnceLock::new();
+    READ_AHEAD.get_or_init(|| Mutex::new(HddReadAhead::new()))
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -389,6 +1090,8 @@ const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
+/// Maximum queued requests a Full-mode fast worker scans per lane.
+const FAST_SCAN_WINDOW: usize = 64;
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -409,6 +1112,14 @@ struct Lanes {
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
+    /// Running non-urgent reads admitted by the Soft HDD policy.
+    soft_bg_running: usize,
+    /// Running background-media reads (effective class 0), capped at one.
+    soft_c0_running: usize,
+    /// Rolling 50 ms byte budgets for normal assets and background media.
+    soft_bg_window_start: Instant,
+    soft_bg_window_bytes: u64,
+    soft_c0_window_bytes: u64,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -446,9 +1157,15 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
+    /// Effective scheduler class, mapped to 0=low, 1=normal, 2=high.
+    class: u8,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
+    /// Whether this job occupies a Soft-mode non-urgent concurrency slot.
+    soft_bg_accounted: bool,
+    /// Whether this job occupies the single background-media slot.
+    soft_c0_accounted: bool,
     staging: u64,
     queued: Stamp,
 }
@@ -516,6 +1233,11 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: STAGING,
                     starved: false,
                     blocked: None,
+                    soft_bg_running: 0,
+                    soft_c0_running: 0,
+                    soft_bg_window_start: Instant::now(),
+                    soft_bg_window_bytes: 0,
+                    soft_c0_window_bytes: 0,
                     clock: [0; 4],
                     now: 0,
                     lane_now: [0; 4],
@@ -526,28 +1248,39 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
+        let mode = hdd_prio_mode();
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let ecores = crate::modules::placement::background_ecores_count();
+        // Hydra Full asks for at least eight workers; retain VODKA's physical-RAM
+        // cap so a 16 GiB machine still defaults to four rather than oversubscribing.
+        let target_parallelism = if mode == HddPrioMode::Full {
+            parallelism.max(8)
+        } else {
+            parallelism
+        };
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|n| n.trim().parse::<usize>().ok())
             .map_or_else(
                 || {
-                    let base = dstorage_workers_for(total_ram_gib(), parallelism);
+                    let base = dstorage_workers_for(total_ram_gib(), target_parallelism);
                     if ecores >= 4 { base.min(ecores) } else { base }
                 },
                 |n| n.clamp(1, 64),
             );
         let started = (0..workers)
             .filter(|i| {
+                // Full reserves the first two threads for HDD misses; additional
+                // workers drain memory, SSD and indexed persistent-cache hits.
+                let allow_hdd_miss = mode != HddPrioMode::Full || *i < 2;
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, mode, allow_hdd_miss))
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::debug!(workers = started, mode = ?mode, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -580,27 +1313,52 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, mode: HddPrioMode, allow_hdd_miss: bool) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
+    // Full runs at NORMAL to keep streaming responsive; Soft stays BELOW_NORMAL
+    // to preserve more CPU headroom for the game on HDD-bound scenes.
     unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
-        );
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            THREAD_PRIORITY_NORMAL,
+        };
+        let priority = if mode == HddPrioMode::Soft {
+            THREAD_PRIORITY_BELOW_NORMAL
+        } else {
+            THREAD_PRIORITY_NORMAL
+        };
+        SetThreadPriority(GetCurrentThread(), priority);
     }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        let next = if mode == HddPrioMode::Full && !allow_hdd_miss {
+            lanes.start_fast()
+        } else {
+            lanes.start()
+        };
+        let Some(mut job) = next else {
+            let retry_after = if mode == HddPrioMode::Soft {
+                lanes.soft_budget_wait()
+            } else {
+                None
+            };
+            lanes = match retry_after {
+                Some(wait) => scheduler
+                    .work
+                    .wait_timeout(lanes, wait)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0,
+                None => scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner()),
+            };
             continue;
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = {
+            let _class_guard = JobClassGuard::enter(job.class);
+            execute(&job.request, job.into.as_ref())
+        };
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -641,42 +1399,109 @@ impl Lanes {
     /// until in-flight staging drains enough for the blocked winner (or
     /// `staged == 0` for oversized requests).
     fn start(&mut self) -> Option<Job> {
+        let soft_mode = hdd_prio_mode() == HddPrioMode::Soft;
+        if soft_mode
+            && Instant::now().saturating_duration_since(self.soft_bg_window_start) >= SOFT_BG_WINDOW
+        {
+            self.soft_bg_window_start = Instant::now();
+            self.soft_bg_window_bytes = 0;
+            self.soft_c0_window_bytes = 0;
+        }
+
         if let Some(blocked) = self.blocked {
             let still_front = self
                 .lanes
                 .get(&blocked.lane)
-                .and_then(|l| l.reads.front())
+                .and_then(|lane| lane.reads.front())
                 .is_some_and(|(seq, ..)| *seq == blocked.seq);
             if !still_front {
                 self.blocked = None;
             }
         }
 
+        let camera_prefetch_on = camera_velocity_prefetch_enabled();
+        let world_priority_on = world_priority_enabled();
+        let use_path_priority = camera_prefetch_on || world_priority_on;
+        let camera_speed = if camera_prefetch_on { camera_speed_mps() } else { 0.0 };
+        let camera_lookahead = if camera_prefetch_on { camera_lookahead_m() } else { 0.0 };
+        let pending: usize = self
+            .lanes
+            .values()
+            .map(|lane| lane.unsubmitted.len() + lane.reads.len() + lane.running.len())
+            .sum();
+
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let key = |lane: &Lane, seq: u64, request: &QueuedRequest| {
+            let class = if use_path_priority {
+                effective_request_class(
+                    lane.class,
+                    request.stream_class,
+                    world_priority_on,
+                    camera_prefetch_on,
+                    camera_speed,
+                    camera_lookahead,
+                    pending,
+                )
+            } else {
+                lane.class
+            };
+            ((clock[class], class, lane.clock, seq), class)
+        };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+        let soft_allowed = |class: usize, size: u64| {
+            if !soft_mode || class >= 2 {
+                return true;
+            }
+            if self.soft_bg_running >= soft_bg_concurrency() || (class == 0 && self.soft_c0_running >= 1) {
+                return false;
+            }
+            let used = if class == 0 { self.soft_c0_window_bytes } else { self.soft_bg_window_bytes };
+            used == 0 || used.saturating_add(size) <= soft_bg_bytes_per_window()
+        };
 
-        let (_, winner_id, winner_seq, winner_staging) = self
+        let (_, winner_id, winner_seq, winner_staging, winner_class, winner_size) = self
             .lanes
             .iter()
-            .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
+            .filter_map(|(&id, lane)| {
+                let (seq, request, _, _) = lane.reads.front()?;
+                let (priority_key, class) = key(lane, *seq, request);
+                let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+                Some((priority_key, id, *seq, staging_bytes(request), class, size))
             })
-            .min_by_key(|&(k, _, _, _)| k)?;
+            .min_by_key(|candidate| candidate.0)?;
 
-        let id = if fits(winner_staging) {
-            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
+        let winner_soft_blocked = !soft_allowed(winner_class, winner_size);
+        let (id, class) = if winner_soft_blocked {
+            // Soft-mode admission happens before staging is consumed. Other lanes,
+            // especially urgent world/collision reads, remain eligible to run.
+            let Some((_, bypass_id, bypass_class)) = self
+                .lanes
+                .iter()
+                .filter_map(|(&id, lane)| {
+                    let (seq, request, _, _) = lane.reads.front()?;
+                    let (priority_key, class) = key(lane, *seq, request);
+                    let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+                    (fits(staging_bytes(request)) && soft_allowed(class, size))
+                        .then_some((priority_key, id, class))
+                })
+                .min_by_key(|candidate| candidate.0)
+            else {
+                self.starved = true;
+                return None;
+            };
+            (bypass_id, bypass_class)
+        } else if fits(winner_staging) {
+            if self.blocked.is_some_and(|blocked| blocked.seq == winner_seq) {
                 self.blocked = None;
             }
-            winner_id
+            (winner_id, winner_class)
         } else {
             // Preserve accumulated bypasses if another blocked leader takes
-            // over while `staged > 0` so alternating leaders cannot starve.
-            let bypasses = self.blocked.map_or(0, |b| b.bypasses);
-            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
+            // over while staged bytes are nonzero so alternating leaders cannot starve.
+            let bypasses = self.blocked.map_or(0, |blocked| blocked.bypasses);
+            if self.blocked.is_none_or(|blocked| blocked.seq != winner_seq) {
                 self.blocked = Some(BlockedWinner {
                     lane: winner_id,
                     seq: winner_seq,
@@ -688,15 +1513,17 @@ impl Lanes {
                 stats::refused();
                 return None;
             }
-            let Some(bypass_id) = self
+            let Some((_, bypass_id, bypass_class)) = self
                 .lanes
                 .iter()
-                .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                .filter_map(|(&id, lane)| {
+                    let (seq, request, _, _) = lane.reads.front()?;
+                    let (priority_key, class) = key(lane, *seq, request);
+                    let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+                    (fits(staging_bytes(request)) && soft_allowed(class, size))
+                        .then_some((priority_key, id, class))
                 })
-                .min_by_key(|&(k, _)| k)
-                .map(|(_, id)| id)
+                .min_by_key(|candidate| candidate.0)
             else {
                 self.starved = true;
                 stats::refused();
@@ -705,11 +1532,99 @@ impl Lanes {
             if let Some(blocked) = &mut self.blocked {
                 blocked.bypasses += 1;
             }
-            bypass_id
+            (bypass_id, bypass_class)
+        };
+
+        let lane = self.lanes.get_mut(&id)?;
+        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let staging = staging_bytes(&request);
+        lane.running.insert(seq, request.address_destination());
+        self.staged += staging;
+        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        let soft_bg_accounted = soft_mode && class < 2;
+        let soft_c0_accounted = soft_bg_accounted && class == 0;
+        if soft_bg_accounted {
+            self.soft_bg_running += 1;
+            if soft_c0_accounted {
+                self.soft_c0_running += 1;
+                self.soft_c0_window_bytes = self.soft_c0_window_bytes.saturating_add(size);
+            } else {
+                self.soft_bg_window_bytes = self.soft_bg_window_bytes.saturating_add(size);
+            }
+        }
+        self.now = self.clock[class];
+        self.clock[class] += size * COST[class];
+        self.lane_now[class] = lane.clock;
+        lane.clock += size;
+        Some(Job {
+            lane: id,
+            seq,
+            class: class.min(2) as u8,
+            request,
+            into,
+            soft_bg_accounted,
+            soft_c0_accounted,
+            staging,
+            queued,
+        })
+    }
+
+    /// Full-mode fast workers take memory/SSD requests and verified-index
+    /// cache candidates, but leave uncached HDD reads to the two I/O workers.
+    fn start_fast(&mut self) -> Option<Job> {
+        let staged = self.staged;
+        let staging_limit = self.staging;
+        let camera_prefetch_on = camera_velocity_prefetch_enabled();
+        let world_priority_on = world_priority_enabled();
+        let use_path_priority = camera_prefetch_on || world_priority_on;
+        let camera_speed = if camera_prefetch_on { camera_speed_mps() } else { 0.0 };
+        let camera_lookahead = if camera_prefetch_on { camera_lookahead_m() } else { 0.0 };
+        let pending: usize = self
+            .lanes
+            .values()
+            .map(|lane| lane.unsubmitted.len() + lane.reads.len() + lane.running.len())
+            .sum();
+        let mut winner: Option<((u64, usize, u64, u64), u64, usize, usize)> = None;
+
+        for (&id, lane) in &self.lanes {
+            for (index, (seq, request, _, _)) in lane.reads.iter().take(FAST_SCAN_WINDOW).enumerate() {
+                if !request_is_fast_no_hdd(request) {
+                    continue;
+                }
+                let need = staging_bytes(request);
+                if staged > 0 && staged.saturating_add(need) > staging_limit {
+                    continue;
+                }
+                let class = if use_path_priority {
+                    effective_request_class(
+                        lane.class,
+                        request.stream_class,
+                        world_priority_on,
+                        camera_prefetch_on,
+                        camera_speed,
+                        camera_lookahead,
+                        pending,
+                    )
+                } else {
+                    lane.class
+                };
+                let key = (self.clock[class], class, lane.clock, *seq);
+                if winner.as_ref().is_none_or(|(best, _, _, _)| key < *best) {
+                    winner = Some((key, id, index, class));
+                }
+                // Keep FIFO order within each queue once an eligible entry is found.
+                break;
+            }
+        }
+
+        let Some((_, id, index, class)) = winner else {
+            if self.lanes.values().any(|lane| !lane.reads.is_empty()) {
+                self.starved = true;
+            }
+            return None;
         };
         let lane = self.lanes.get_mut(&id)?;
-        let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (seq, request, queued, into) = lane.reads.remove(index)?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -721,11 +1636,65 @@ impl Lanes {
         Some(Job {
             lane: id,
             seq,
+            class: class.min(2) as u8,
             request,
             into,
+            soft_bg_accounted: false,
+            soft_c0_accounted: false,
             staging,
             queued,
         })
+    }
+
+    /// If queued non-urgent work is blocked only by its 50 ms byte budget,
+    /// wake workers when the window rolls over. Concurrency limits wake on finish.
+    fn soft_budget_wait(&self) -> Option<std::time::Duration> {
+        if hdd_prio_mode() != HddPrioMode::Soft
+            || self.soft_bg_running >= soft_bg_concurrency()
+        {
+            return None;
+        }
+        let camera_prefetch_on = camera_velocity_prefetch_enabled();
+        let world_priority_on = world_priority_enabled();
+        let use_path_priority = camera_prefetch_on || world_priority_on;
+        let camera_speed = if camera_prefetch_on { camera_speed_mps() } else { 0.0 };
+        let camera_lookahead = if camera_prefetch_on { camera_lookahead_m() } else { 0.0 };
+        let pending: usize = self
+            .lanes
+            .values()
+            .map(|lane| lane.unsubmitted.len() + lane.reads.len() + lane.running.len())
+            .sum();
+        let cap = soft_bg_bytes_per_window();
+        let blocked_by_window = self.lanes.values().any(|lane| {
+            let Some((_, request, _, _)) = lane.reads.front() else { return false };
+            let class = if use_path_priority {
+                effective_request_class(
+                    lane.class,
+                    request.stream_class,
+                    world_priority_on,
+                    camera_prefetch_on,
+                    camera_speed,
+                    camera_lookahead,
+                    pending,
+                )
+            } else {
+                lane.class
+            };
+            if class >= 2 || (class == 0 && self.soft_c0_running >= 1) {
+                return false;
+            }
+            let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+            let used = if class == 0 { self.soft_c0_window_bytes } else { self.soft_bg_window_bytes };
+            used > 0 && used.saturating_add(size) > cap
+        });
+        if !blocked_by_window {
+            return None;
+        }
+        Some(
+            SOFT_BG_WINDOW
+                .saturating_sub(Instant::now().saturating_duration_since(self.soft_bg_window_start))
+                .max(std::time::Duration::from_millis(1)),
+        )
     }
 
     fn release_staging(&mut self, job: &mut Job) {
@@ -734,6 +1703,12 @@ impl Lanes {
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        if job.soft_bg_accounted {
+            self.soft_bg_running = self.soft_bg_running.saturating_sub(1);
+        }
+        if job.soft_c0_accounted {
+            self.soft_c0_running = self.soft_c0_running.saturating_sub(1);
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -931,14 +1906,22 @@ impl Request {
 /// request is still queued or running (larp #5461).
 struct QueuedRequest {
     request: Request,
+    /// Cached file class so scheduler selection does not chase raw file pointers.
+    stream_class: Option<u8>,
 }
 
 impl QueuedRequest {
     fn new(request: Request) -> Self {
-        if let Some(file) = request.file_source() {
+        let file = request.file_source();
+        if let Some(file) = file {
             add_ref_instance(file);
         }
-        Self { request }
+        let stream_class = if request.options & MEMORY_SOURCE != 0 {
+            Some(if request.source_size <= 64 * 1024 { 2 } else { 1 })
+        } else {
+            file.map(|file| unsafe { &*file }.state.stream_class)
+        };
+        Self { request, stream_class }
     }
 
     /// Releases the held file reference early (outside the scheduler lock and
@@ -1194,33 +2177,54 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        // A file read into a title address is the kernel's write, and the
-        // kernel does not fault into the GPU side's guard: a block guarded
-        // again between `kernel_write_begins` and the read (the guard over all
-        // the views of a page protects other views from other threads) made
-        // the read fail with ERROR_INVALID_USER_BUFFER, and the title stops
-        // at the failed request (runs amd-C and amd-C2, seconds after the
-        // world's first frame). It is read beside and copied in: our copy
-        // faults into the guard like the title's own writes.
+        // Small raw cache entries are only eligible for file-backed HDD reads.
+        let raw_wanted = if raw_hdd_cache_requested() && file_is_hdd(request) {
+            store::wanted(request, file_id(request), true)
+        } else {
+            None
+        };
+        if let Some(wanted) = &raw_wanted {
+            if let Some(stored) = stats::timed(Phase::Store, || wanted.get())
+                && stored.bytes().len() == size
+            {
+                stats::timed(Phase::Write, || {
+                    into_destination(request, into, size, |out| {
+                        out.copy_from_slice(stored.bytes());
+                        Ok(size)
+                    })
+                })
+                .map_err(|hr| fail(hr, "copying raw SSD cache hit"))?;
+                return Ok(Served::Stored);
+            }
+        }
+        // A file read into a title address is bounced through normal host memory:
+        // the copy faults into the title's guarded-memory machinery correctly.
         let bounce = options & MEMORY_SOURCE == 0;
-        return stats::timed(Phase::Write, || {
+        let mut kept = None;
+            stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
                 let mut data = vec![0; size];
                 read_into(request, &mut data)?;
+                if let Some(wanted) = &raw_wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&data));
+                }
                 out.copy_from_slice(&data);
                 Ok(size)
             })
         })
-        .map(|()| Served::Plain)
-        .map_err(|hr| fail(hr, "copying"));
+        .map_err(|hr| fail(hr, "copying"))?;
+        if let (Some(wanted), Some(kept)) = (raw_wanted, kept) {
+            wanted.put(kept);
+        }
+        return Ok(Served::Plain);
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
+    let wanted = store::wanted(request, file_id(request), false);
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
@@ -1261,6 +2265,34 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         "dstorage: request done"
     );
     Ok(Served::Decoded)
+}
+
+/// Whether this request is backed by a file the launcher identified as HDD.
+fn file_is_hdd(request: &Request) -> bool {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return false;
+    }
+    // SAFETY: a file object created by open_file; requests hold a reference until completion.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.is_hdd
+}
+
+/// A fast-worker hint: true when running the request should not need an HDD
+/// miss. Indexed cache entries are only hints; the real cache read validates
+/// the record and can still fall through to the normal HDD path if it is bad.
+fn request_is_fast_no_hdd(request: &Request) -> bool {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return true;
+    }
+    let Some(file) = request.file_source() else {
+        return true;
+    };
+    // SAFETY: queued requests hold a reference to the opened file object.
+    let instance = unsafe { &*file };
+    let file = &instance.state;
+    if !file.is_hdd {
+        return true;
+    }
+    store::wanted(request, file.id.as_ref(), true).is_some_and(|wanted| wanted.is_indexed())
 }
 
 /// The store's name for a request's file (none for a memory source).
@@ -1459,6 +2491,160 @@ fn retried(error: &std::io::Error) {
     }
 }
 
+/// Whether a Direct I/O error means this volume/driver does not support
+/// the unbuffered request shape. Disable it for this open file and retry buffered.
+fn direct_io_unsupported(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::InvalidInput
+        || matches!(error.raw_os_error(), Some(1 | 50 | 87 | 1784))
+}
+
+/// One positional read, retrying transient Windows resource failures and
+/// falling back to the ordinary cached file handle if Direct I/O is rejected.
+fn read_file_once(
+    entry: &File,
+    buffered: &std::fs::File,
+    direct: Option<&std::fs::File>,
+    out: &mut [u8],
+    offset: u64,
+) -> std::io::Result<usize> {
+    let mut waited = 0;
+    loop {
+        let result = if direct.is_some() && !entry.direct_io_disabled.load(Ordering::Acquire) {
+            read_direct(direct.expect("checked Direct I/O handle"), out, offset)
+        } else {
+            buffered.seek_read(out, offset)
+        };
+        match result {
+            Err(error) if direct.is_some() && direct_io_unsupported(&error) => {
+                if !entry.direct_io_disabled.swap(true, Ordering::AcqRel) {
+                    tracing::warn!(%error, "dstorage: Direct I/O rejected by the drive; switching this file to buffered reads");
+                }
+                continue;
+            }
+            Err(error) if direct.is_some() && transient(&error) && waited < RETRY_WAITS.len() => {
+                retried(&error);
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                waited += 1;
+            }
+            Err(error) if direct.is_some() => {
+                if !entry.direct_io_disabled.swap(true, Ordering::AcqRel) {
+                    tracing::warn!(%error, "dstorage: Direct I/O read failed; switching this file to buffered reads");
+                }
+                continue;
+            }
+            Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
+                retried(&error);
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                waited += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Waits for one Windows overlapped read to complete before returning its buffer.
+fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent};
+
+    struct Event(HANDLE);
+    impl Drop for Event {
+        fn drop(&mut self) {
+            // SAFETY: this thread-local event is owned by this wrapper.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    thread_local! {
+        static DONE: Event = Event(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+    }
+    DONE.with(|done| {
+        if done.0.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Reset the manual-reset event before reusing the OVERLAPPED structure.
+        if unsafe { ResetEvent(done.0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut overlapped = OVERLAPPED { hEvent: done.0, ..Default::default() };
+        overlapped.Anonymous.Anonymous.Offset = offset as u32;
+        overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+        let len = out.len().min(1 << 30) as u32;
+        let mut completed = 0u32;
+        // SAFETY: out and OVERLAPPED remain valid until GetOverlappedResult completes.
+        let started = unsafe {
+            ReadFile(
+                file.as_raw_handle(),
+                out.as_mut_ptr(),
+                len,
+                std::ptr::null_mut(),
+                &mut overlapped,
+            )
+        } != 0;
+        let mut error = std::io::Error::last_os_error();
+        let success = if started || error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+            // SAFETY: the operation and buffer remain alive until this wait returns.
+            let ok = unsafe { GetOverlappedResult(file.as_raw_handle(), &overlapped, &mut completed, 1) } != 0;
+            error = std::io::Error::last_os_error();
+            ok
+        } else {
+            false
+        };
+        if success {
+            Ok(completed as usize)
+        } else if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+            Ok(0)
+        } else {
+            Err(error)
+        }
+    })
+}
+
+const DIRECT_IO_SECTOR: usize = 4096;
+const DIRECT_IO_MAX_READ: usize = 1 << 20;
+
+/// Returns the sector-aligned (offset, length, prefix) covering a requested range.
+fn direct_io_layout(offset: u64, len: usize) -> Option<(u64, usize, usize)> {
+    let sector = DIRECT_IO_SECTOR as u64;
+    let prefix = usize::try_from(offset % sector).ok()?;
+    let aligned_len = prefix.checked_add(len)?.checked_add(DIRECT_IO_SECTOR - 1)?
+        & !(DIRECT_IO_SECTOR - 1);
+    if aligned_len == 0 || aligned_len > DIRECT_IO_MAX_READ {
+        return None;
+    }
+    Some((offset - prefix as u64, aligned_len, prefix))
+}
+
+/// Reads unbuffered from the aligned sectors surrounding the requested bytes.
+/// The caller uses a per-worker handle opened with OVERLAPPED | NO_BUFFERING.
+fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    let Some((aligned_offset, aligned_len, prefix)) = direct_io_layout(offset, out.len()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    if offset.is_multiple_of(DIRECT_IO_SECTOR as u64)
+        && out.len().is_multiple_of(DIRECT_IO_SECTOR)
+        && (out.as_ptr() as usize).is_multiple_of(DIRECT_IO_SECTOR)
+    {
+        return read_overlapped(file, out, offset);
+    }
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Vec<u8>> =
+            std::cell::RefCell::new(vec![0u8; DIRECT_IO_MAX_READ + DIRECT_IO_SECTOR]);
+    }
+    BUFFER.with_borrow_mut(|buffer| {
+        let skip = buffer.as_ptr().align_offset(DIRECT_IO_SECTOR);
+        let aligned = &mut buffer[skip..skip + aligned_len];
+        let read = read_overlapped(file, aligned, aligned_offset)?;
+        let count = read.saturating_sub(prefix).min(out.len());
+        if count > 0 {
+            out[..count].copy_from_slice(&aligned[prefix..prefix + count]);
+        }
+        Ok(count)
+    })
+}
+
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
@@ -1467,30 +2653,103 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let owned = entry.reader();
+    let direct_owned = if out.is_empty() { None } else { entry.direct_reader() };
+    let owned = if direct_owned.is_none() { entry.reader() } else { None };
     let file = owned.as_ref().unwrap_or(&entry.file);
-    let mut done = 0;
-    let mut waited = 0;
-    let result = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            // Windows out of a kernel resource for the moment (seen on PCs
-            // short of memory as hundreds of failed reads, then the title's
-            // assertion): wait and read again, for about two seconds at most.
-            Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
-                retried(&error);
-                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
-                waited += 1;
+    let direct_file = direct_owned.as_ref();
+
+    let result = if entry.is_hdd {
+        // Hydra Soft mode: split large HDD requests into bounded pieces so an
+        // urgent request can take the disk between chunks. Small reads from
+        // selected archives can be served from the 16 x 256 KiB RAM read-ahead.
+        (|| -> Result<(), HRESULT> {
+            let class = current_job_class();
+            let use_readahead =
+                hdd_prio_mode().readahead_for(entry.soft_readahead)
+                    && hdd_read_ahead_enabled()
+                    && entry.cache_id != 0;
+            let arbiter = hdd_arbiter();
+            let mut done = 0usize;
+            while done < out.len() {
+                let chunk_len = hdd_chunk_len(out.len() - done, direct_file.is_some());
+                let slice = &mut out[done..done + chunk_len];
+                let chunk_offset = request.offset + done as u64;
+
+                if use_readahead && slice.len() <= hdd_read_ahead_max_request() {
+                    let cached = hdd_read_ahead()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .try_read_cached(entry.cache_id, chunk_offset, slice);
+                    if let Some(count) = cached {
+                        if count == 0 {
+                            return Err(END_OF_FILE);
+                        }
+                        done += count;
+                        continue;
+                    }
+                }
+
+                let _guard = arbiter.acquire(class, entry.cache_id, chunk_offset);
+                let (read_result, raw_end) = {
+                    let mut raw_end = chunk_offset;
+                    let mut raw_read = |buffer: &mut [u8], at: u64| {
+                        let result = read_file_once(entry, file, direct_file, buffer, at);
+                        if let Ok(count) = &result {
+                            raw_end = at.saturating_add(*count as u64);
+                        }
+                        result
+                    };
+                    let result = if use_readahead && slice.len() <= hdd_read_ahead_max_request() {
+                        hdd_read_ahead()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .read_through(entry.cache_id, chunk_offset, slice, &mut raw_read)
+                    } else {
+                        raw_read(slice, chunk_offset)
+                    };
+                    (result, raw_end)
+                };
+                if raw_end > chunk_offset {
+                    arbiter.advance_head(entry.cache_id, raw_end);
+                }
+                drop(_guard);
+
+                match read_result {
+                    Ok(0) => return Err(END_OF_FILE),
+                    Ok(count) => {
+                        done += count;
+                        if done < out.len() && arbiter.has_higher_waiter(class) {
+                            std::thread::yield_now();
+                        }
+                    }
+                    Err(error) => return Err(from_win32(&error)),
+                }
             }
-            Err(error) => break Err(from_win32(&error)),
+            Ok(())
+        })()
+    } else {
+        let mut done = 0usize;
+        loop {
+            if done == out.len() {
+                break Ok(());
+            }
+            match read_file_once(entry, file, direct_file, &mut out[done..], request.offset + done as u64) {
+                Ok(0) => break Err(END_OF_FILE),
+                Ok(count) => done += count,
+                Err(error) => break Err(from_win32(&error)),
+            }
         }
     };
+
     if let Some(reader) = owned {
         entry.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+    }
+    if let Some(reader) = direct_owned {
+        if !entry.direct_io_disabled.load(Ordering::Acquire) {
+            entry.direct_readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+        }
+        // If Direct I/O was rejected, drop this unbuffered handle rather than
+        // returning it to a pool that would repeatedly issue the same failing I/O.
     }
     result
 }
@@ -1582,6 +2841,43 @@ mod queue_tests {
     use super::*;
 
     #[test]
+    fn hdd_priority_modes_select_the_expected_read_ahead_scope() {
+        assert_eq!(HddPrioMode::parse(None), HddPrioMode::Off);
+        assert_eq!(HddPrioMode::parse(Some("0")), HddPrioMode::Off);
+        assert_eq!(HddPrioMode::parse(Some("soft")), HddPrioMode::Soft);
+        assert_eq!(HddPrioMode::parse(Some("2")), HddPrioMode::Soft);
+        assert_eq!(HddPrioMode::parse(Some("1")), HddPrioMode::Full);
+        assert_eq!(HddPrioMode::parse(Some("full")), HddPrioMode::Full);
+        assert!(HddPrioMode::Soft.readahead_for(true));
+        assert!(!HddPrioMode::Soft.readahead_for(false));
+        assert!(HddPrioMode::Full.readahead_for(true));
+        assert!(HddPrioMode::Full.readahead_for(false));
+        assert!(!HddPrioMode::Off.readahead_for(true));
+    }
+
+    #[test]
+    fn direct_io_layout_covers_unaligned_reads_without_overrunning_the_scratch_buffer() {
+        assert_eq!(direct_io_layout(0, 4096), Some((0, 4096, 0)));
+        assert_eq!(direct_io_layout(4096, 4096), Some((4096, 4096, 0)));
+        assert_eq!(direct_io_layout(123, 300), Some((0, 4096, 123)));
+        assert_eq!(direct_io_layout(4095, 8192), Some((0, 12288, 4095)));
+        assert_eq!(direct_io_layout(0, DIRECT_IO_MAX_READ), Some((0, DIRECT_IO_MAX_READ, 0)));
+        assert_eq!(direct_io_layout(1, DIRECT_IO_MAX_READ), None);
+        assert_eq!(
+            direct_io_layout(u64::MAX, 1),
+            Some((u64::MAX - 4095, DIRECT_IO_SECTOR, 4095))
+        );
+    }
+
+    #[test]
+    fn direct_io_rejection_selects_the_buffered_fallback() {
+        assert!(direct_io_unsupported(&std::io::Error::from(std::io::ErrorKind::InvalidInput)));
+        assert!(direct_io_unsupported(&std::io::Error::from_raw_os_error(50)));
+        assert!(direct_io_unsupported(&std::io::Error::from_raw_os_error(87)));
+        assert!(!direct_io_unsupported(&std::io::Error::from_raw_os_error(1450)));
+    }
+
+    #[test]
     fn reads_refused_for_want_of_a_resource_are_tried_again() {
         assert!(transient(&std::io::Error::from_raw_os_error(1450)));
         assert!(transient(&std::io::Error::from_raw_os_error(1455)));
@@ -1634,6 +2930,11 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
+            soft_bg_running: 0,
+            soft_c0_running: 0,
+            soft_bg_window_start: Instant::now(),
+            soft_bg_window_bytes: 0,
+            soft_c0_window_bytes: 0,
             clock: [0; 4],
             now: 0,
             lane_now: [0; 4],
@@ -1824,5 +3125,54 @@ mod queue_tests {
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
         lanes.finish(&resumed, Ok(()));
+    }
+}
+
+
+#[cfg(test)]
+mod camera_velocity_streaming_tests {
+    use super::*;
+
+    #[test]
+    fn hdd_chunk_size_respects_direct_io_alignment_limit() {
+        assert_eq!(hdd_chunk_len(4 << 20, false), hdd_preempt_chunk_bytes());
+        let configured = hdd_preempt_chunk_bytes();
+        assert!(hdd_chunk_len(4 << 20, true) <= DIRECT_IO_MAX_READ - DIRECT_IO_SECTOR);
+        assert_eq!(hdd_chunk_len(1024, true), 1024);
+        assert_eq!(configured >= 64 * 1024, true);
+    }
+
+    #[test]
+    fn classifies_gameplay_and_background_archives() {
+        assert_eq!(stream_class_for_path(r"D:\game\x64\audio.rpf"), 0);
+        assert_eq!(stream_class_for_path(r"D:\game\x64\movies.rpf"), 0);
+        assert_eq!(stream_class_for_path(r"D:\game\x64\levels.rpf"), 2);
+        assert_eq!(stream_class_for_path(r"D:\game\x64\collision\city.ybn"), 2);
+        assert_eq!(stream_class_for_path(r"D:\game\x64\props.ttpf"), 1);
+    }
+
+    #[test]
+    fn fast_camera_motion_demotes_background_but_not_world_data() {
+        assert_eq!(effective_request_class(3, Some(0), true, true, 0.0, 0.0, 10), 1);
+        assert_eq!(effective_request_class(3, Some(0), true, false, 0.0, 0.0, 10), 0);
+        assert_eq!(effective_request_class(3, Some(0), true, true, 12.0, 8.0, 10), 0);
+        assert_eq!(effective_request_class(3, Some(0), true, true, 0.0, 0.0, 65), 0);
+        assert_eq!(effective_request_class(3, Some(2), true, false, 20.0, 24.0, 100), 3);
+        assert_eq!(effective_request_class(3, Some(2), false, false, 20.0, 24.0, 100), 1);
+        assert_eq!(effective_request_class(3, None, true, false, 20.0, 24.0, 100), 3);
+        assert_eq!(effective_request_class(3, Some(2), false, false, 0.0, 0.0, 0), 3);
+    }
+
+    #[test]
+    fn camera_velocity_tracker_resets_on_first_sample_and_teleport() {
+        let mut tracker = CameraVelocityTracker::default();
+        let now = Instant::now();
+        assert_eq!(tracker.update([0.0, 0.0, 0.0], now), (0.0, 0.0));
+        let _ = tracker.update([0.5, 0.0, 0.0], now + std::time::Duration::from_millis(16));
+        let reset = tracker.update(
+            [500.0, 0.0, 0.0],
+            now + std::time::Duration::from_millis(32),
+        );
+        assert_eq!(reset, (0.0, 0.0));
     }
 }

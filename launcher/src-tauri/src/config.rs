@@ -68,6 +68,18 @@ pub struct LaunchOptions {
     pub ds_lightbar: String,
     pub ds_haptics: bool,
     pub dstorage_cache_gb: Option<u64>,
+    pub dstorage_hdd_mode: String,
+    pub dstorage_workers: Option<u8>,
+    pub dstorage_io: String,
+    pub dstorage_raw_cache: bool,
+    pub dstorage_readahead: bool,
+    pub dstorage_readahead_slots: u8,
+    pub dstorage_readahead_kb: u16,
+    pub dstorage_chunk_kb: u16,
+    pub dstorage_camera_prefetch: bool,
+    pub dstorage_world_priority: bool,
+    pub dstorage_soft_bg_conc: u8,
+    pub dstorage_soft_mb_per_frame: u16,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
 }
@@ -102,7 +114,19 @@ impl Default for LaunchOptions {
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
-            dstorage_cache_gb: None,
+            dstorage_cache_gb: Some(20),
+            dstorage_hdd_mode: "auto".into(),
+            dstorage_workers: None,
+            dstorage_io: "buffered".into(),
+            dstorage_raw_cache: true,
+            dstorage_readahead: true,
+            dstorage_readahead_slots: 16,
+            dstorage_readahead_kb: 256,
+            dstorage_chunk_kb: 512,
+            dstorage_camera_prefetch: true,
+            dstorage_world_priority: true,
+            dstorage_soft_bg_conc: 2,
+            dstorage_soft_mb_per_frame: 8,
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
         }
@@ -343,9 +367,26 @@ impl Config {
         ensure!(
             options
                 .dstorage_cache_gb
-                .is_none_or(|amount| amount <= (u64::MAX >> 30)),
-            "DirectStorage cache cap is too large"
+                .is_none_or(|amount| amount <= 128),
+            "DirectStorage cache cap must be between 0 and 128 GiB"
         );
+        ensure!(
+            matches!(options.dstorage_hdd_mode.as_str(), "auto" | "off" | "soft" | "full"),
+            "Choose Auto, Off, Soft or Full for HDD streaming"
+        );
+        ensure!(
+            options.dstorage_workers.is_none_or(|workers| (1..=64).contains(&workers)),
+            "DirectStorage workers must be Auto or between 1 and 64"
+        );
+        ensure!(
+            matches!(options.dstorage_io.as_str(), "buffered" | "direct"),
+            "Choose Buffered or Direct I/O"
+        );
+        ensure!((1..=64).contains(&options.dstorage_readahead_slots), "Read-ahead slots must be between 1 and 64");
+        ensure!([64, 128, 256, 512, 1024].contains(&options.dstorage_readahead_kb), "Read-ahead block size must be 64, 128, 256, 512 or 1024 KiB");
+        ensure!([64, 128, 256, 512, 1024, 2048, 4096].contains(&options.dstorage_chunk_kb), "HDD chunk size must be between 64 and 4096 KiB");
+        ensure!((1..=8).contains(&options.dstorage_soft_bg_conc), "Soft background concurrency must be between 1 and 8");
+        ensure!([1, 2, 4, 8, 16, 32, 64, 128].contains(&options.dstorage_soft_mb_per_frame), "Soft background budget must be between 1 and 128 MiB");
         ensure!(
             matches!(
                 self.theme.preset.as_str(),

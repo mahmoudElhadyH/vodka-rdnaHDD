@@ -205,7 +205,18 @@ if ($SkipBuild) {
         CARGO_ENCODED_RUSTFLAGS = $null
         CARGO_TARGET_DIR = $launcherTargetDir
         VODKA_BUILD_ID = $buildId
-    } { cargo build --release --locked }
+    } {
+        # Remove game-only Cargo profile overrides from the actual process
+        # environment before launching Cargo for the Tauri launcher.
+        foreach ($name in @(
+            'CARGO_PROFILE_RELEASE',
+            'CARGO_PROFILE_RELEASE_LTO',
+            'CARGO_PROFILE_RELEASE_CODEGEN_UNITS'
+        )) {
+            Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+        }
+        cargo build --release --locked
+    }
 }
 
 Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId

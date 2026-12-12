@@ -1,6 +1,6 @@
-//! The decoded-result store: the bytes a BCPack request with a file source
-//! decoded to, kept across runs so that the same request again is a read
-//! of the store and a copy, with no inflate and no BCPack decode.
+//! The DirectStorage result store: decoded BCPack bytes and small raw HDD reads
+//! kept across runs so repeated requests can be served from the configured cache
+//! drive instead of rereading and decoding the original game archives.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -25,7 +25,7 @@
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes; a result that does not fit is not stored (counted). The
 //! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
-//! (256 by default).
+//! (20 GiB by default).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -59,7 +59,9 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
-const DEFAULT_CAP_GB: u64 = 256;
+const DEFAULT_CAP_GB: u64 = 20;
+/// Raw, uncompressed HDD requests above this size are left on the normal read path.
+const RAW_HDD_CACHE_MAX_BYTES: u32 = 256 << 10;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are merged with their record header into one write.
@@ -501,6 +503,11 @@ impl FileId {
             time: meta.last_write_time(),
         })
     }
+
+    /// Stable per-path identity for the bounded HDD read-ahead slots.
+    pub(crate) fn cache_id(&self) -> u64 {
+        self.path_hash
+    }
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -543,12 +550,33 @@ pub(crate) struct Wanted<'a> {
     file: &'a FileId,
 }
 
+/// Whether this store can serve and retain the request. Zlib-only requests
+/// stay uncached; their inflate is cheap relative to an extra disk-cache read.
+/// Raw reads are eligible only when the caller has identified the source as HDD,
+/// and only up to 256 KiB. Their key has decoding bits zero, so it cannot alias
+/// a decoded BCPack result for the same file offset.
+fn cacheable(request: &Request, allow_raw_hdd: bool) -> bool {
+    if request.options & MEMORY_SOURCE != 0 {
+        return false;
+    }
+    if request.options & BCPACK != 0 {
+        return true;
+    }
+    allow_raw_hdd
+        && request.options & ZLIB == 0
+        && request.source_size > 0
+        && request.source_size <= RAW_HDD_CACHE_MAX_BYTES
+        && request.source_size <= request.destination_size
+}
+
 /// The store's interest in a request: a BCPack request (with or without
-/// zlib) from a file the store can tell apart, while the store is open.
-/// zlib alone is not stored: its inflate is a small part of the requests'
-/// time, and a hit would read more bytes than the source it saves.
-pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+/// zlib), or a small raw file-backed HDD read when explicitly allowed.
+pub(crate) fn wanted<'a>(
+    request: &Request,
+    file: Option<&'a FileId>,
+    allow_raw_hdd: bool,
+) -> Option<Wanted<'a>> {
+    if !cacheable(request, allow_raw_hdd) {
         return None;
     }
     match STATE.load(Acquire) {
@@ -652,6 +680,20 @@ impl Drop for Kept {
 }
 
 impl Wanted<'_> {
+    /// Whether the key is present in the in-memory index. This is a fast
+    /// hint for worker partitioning; the actual read still verifies the record
+    /// and falls back to HDD on a miss or corrupt entry.
+    pub(crate) fn is_indexed(&self) -> bool {
+        let Some(store) = STORE.get() else {
+            return false;
+        };
+        store
+            .index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&self.key)
+    }
+
     /// The stored result, checked, if there is one.
     pub(crate) fn get(&self) -> Option<Stored> {
         if STATE.load(Acquire) != READY {
@@ -892,6 +934,31 @@ mod tests {
             path: file.path.clone(),
             bytes: Kept(payload),
         }
+    }
+
+    #[test]
+    fn raw_hdd_cache_accepts_only_small_file_backed_uncompressed_reads() {
+        let make = |options: u64, source_size: u32, destination_size: u32| Request {
+            options,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size,
+            source: std::ptr::null(),
+            offset: 0x1000,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert!(cacheable(&make(0, 128 << 10, 128 << 10), true));
+        assert!(cacheable(&make(0, 128 << 10, 256 << 10), true));
+        assert!(!cacheable(&make(0, 257 << 10, 257 << 10), true));
+        assert!(!cacheable(&make(0, 128 << 10, 64 << 10), true));
+        assert!(!cacheable(&make(0, 128 << 10, 128 << 10), false));
+        assert!(!cacheable(&make(MEMORY_SOURCE, 128 << 10, 128 << 10), true));
+        assert!(!cacheable(&make(ZLIB, 128 << 10, 128 << 10), true));
+        assert!(cacheable(&make(BCPACK, 512 << 10, 1 << 20), false));
+        assert!(cacheable(&make(BCPACK | ZLIB, 512 << 10, 1 << 20), false));
     }
 
     #[test]
