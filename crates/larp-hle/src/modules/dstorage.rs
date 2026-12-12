@@ -30,6 +30,7 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -321,6 +322,170 @@ fn hdd_priority_enabled() -> bool {
     hdd_prio_mode().is_on()
 }
 
+/// Camera-velocity-aware streaming scheduling. Automatically follows the HDD mode
+/// unless explicitly overridden with LARP_CAMERA_VELOCITY_PREFETCH=0|1.
+pub fn camera_velocity_prefetch_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = match std::env::var("LARP_CAMERA_VELOCITY_PREFETCH") {
+            Ok(value) if matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => false,
+            Ok(value) if matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") => true,
+            _ => hdd_priority_enabled(),
+        };
+        if enabled {
+            tracing::info!(
+                "dstorage: camera-velocity-aware streaming scheduling enabled (world/collision priority; background-media throttling while moving)"
+            );
+        }
+        enabled
+    })
+}
+
+#[derive(Default)]
+struct CameraVelocityTracker {
+    previous_position: Option<[f32; 3]>,
+    previous_at: Option<Instant>,
+    velocity_ema: [f32; 3],
+}
+
+static CAMERA_SPEED_BITS: AtomicU32 = AtomicU32::new(0);
+static CAMERA_LOOKAHEAD_BITS: AtomicU32 = AtomicU32::new(0);
+
+impl CameraVelocityTracker {
+    const TELEPORT_DISTANCE_M: f32 = 150.0;
+    const EMA_ALPHA: f32 = 0.35;
+    const MIN_SPEED_MPS: f32 = 8.0;
+    const LOOKAHEAD_SECONDS: f32 = 2.0;
+    const MAX_LOOKAHEAD_M: f32 = 110.0;
+
+    fn update(&mut self, position: [f32; 3], now: Instant) -> (f32, f32) {
+        let Some(previous) = self.previous_position else {
+            self.previous_position = Some(position);
+            self.previous_at = Some(now);
+            return (0.0, 0.0);
+        };
+        let Some(previous_at) = self.previous_at else {
+            self.previous_position = Some(position);
+            self.previous_at = Some(now);
+            return (0.0, 0.0);
+        };
+
+        let dx = position[0] - previous[0];
+        let dy = position[1] - previous[1];
+        let dz = position[2] - previous[2];
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+        let dt = now.duration_since(previous_at).as_secs_f32();
+        self.previous_position = Some(position);
+        self.previous_at = Some(now);
+
+        if !dt.is_finite() || dt <= 1.0e-4 || dt > 1.0 || distance > Self::TELEPORT_DISTANCE_M {
+            self.velocity_ema = [0.0; 3];
+            return (0.0, 0.0);
+        }
+
+        let alpha = Self::EMA_ALPHA;
+        let retain = 1.0 - alpha;
+        let raw = [dx / dt, dy / dt, dz / dt];
+        for (ema, sample) in self.velocity_ema.iter_mut().zip(raw) {
+            *ema = alpha * sample + retain * *ema;
+        }
+        let speed = (self.velocity_ema[0] * self.velocity_ema[0]
+            + self.velocity_ema[1] * self.velocity_ema[1]
+            + self.velocity_ema[2] * self.velocity_ema[2])
+            .sqrt();
+        let lookahead = if speed < Self::MIN_SPEED_MPS {
+            0.0
+        } else {
+            ((speed - Self::MIN_SPEED_MPS) * Self::LOOKAHEAD_SECONDS)
+                .clamp(0.0, Self::MAX_LOOKAHEAD_M)
+        };
+        (speed, lookahead)
+    }
+}
+
+/// Called from the title's render-thread frame hook with the world-space camera position.
+pub fn update_camera_position(position: [f32; 3]) {
+    if !camera_velocity_prefetch_enabled() || !position.iter().all(|v| v.is_finite()) {
+        return;
+    }
+
+    static TRACKER: OnceLock<Mutex<CameraVelocityTracker>> = OnceLock::new();
+    let now = Instant::now();
+    let Ok(mut tracker) = TRACKER.get_or_init(|| Mutex::new(CameraVelocityTracker::default())).try_lock() else {
+        return;
+    };
+    let (speed, lookahead) = tracker.update(position, now);
+    CAMERA_SPEED_BITS.store(speed.to_bits(), Ordering::Relaxed);
+    CAMERA_LOOKAHEAD_BITS.store(lookahead.to_bits(), Ordering::Relaxed);
+}
+
+fn camera_speed_mps() -> f32 {
+    f32::from_bits(CAMERA_SPEED_BITS.load(Ordering::Relaxed))
+}
+
+fn camera_lookahead_m() -> f32 {
+    f32::from_bits(CAMERA_LOOKAHEAD_BITS.load(Ordering::Relaxed))
+}
+
+/// File classes used to schedule submitted DirectStorage requests:
+/// 0 = background media, 1 = normal assets, 2 = urgent world/collision data.
+fn stream_class_for_path(path: &str) -> u8 {
+    let lower = path.to_ascii_lowercase();
+    let file = lower.rsplit(['\\', '/']).next().unwrap_or("");
+
+    let background = file == "audio.rpf"
+        || (file.starts_with("sfx") && file.ends_with(".rpf"))
+        || file == "movies.rpf"
+        || file.starts_with("anim")
+        || file.starts_with("cutscene")
+        || file.starts_with("speech")
+        || file.starts_with("radio");
+    if background {
+        return 0;
+    }
+
+    let core_world = matches!(
+        file,
+        "levels.rpf" | "navmeshes.rpf" | "data.rpf" | "packs.rpf" | "script.rpf" | "common.rpf"
+    ) || file.ends_with("_script.rpf");
+    let collision_or_roads = lower.contains("\\collision\\")
+        || lower.contains("/collision/")
+        || lower.contains("\\bounds\\")
+        || lower.contains("/bounds/")
+        || lower.contains("\\physics\\")
+        || lower.contains("/physics/")
+        || lower.contains("\\navmesh\\")
+        || lower.contains("/navmesh/")
+        || lower.contains("\\roads\\")
+        || lower.contains("/roads/")
+        || file.starts_with("col_")
+        || file.contains("_col_")
+        || file.contains("_col.")
+        || file.ends_with(".ybn")
+        || file.ends_with(".ybd")
+        || file.ends_with(".ynv")
+        || file.ends_with(".ynd");
+
+    if core_world || collision_or_roads { 2 } else { 1 }
+}
+
+/// Effective class for a request. Background traffic is demoted while the camera
+/// is moving quickly or the queue is backed up; unknown requests keep their queue class.
+fn effective_request_class(
+    lane_class: usize,
+    stream_class: Option<u8>,
+    speed_mps: f32,
+    lookahead_m: f32,
+    pending: usize,
+) -> usize {
+    match stream_class {
+        Some(0) if speed_mps >= 10.0 || lookahead_m >= 4.0 || pending > 64 => 0,
+        Some(0 | 1) => 1,
+        Some(2) => 2,
+        _ => lane_class.min(3),
+    }
+}
+
 fn is_soft_readahead_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let file = lower.rsplit(['\\', '/']).next().unwrap_or("");
@@ -362,6 +527,8 @@ struct File {
     cache_id: u64,
     /// Enabled only when the launcher identifies the game volume as a rotational HDD.
     is_hdd: bool,
+    /// Per-file streaming priority inferred once when DirectStorage opens the source.
+    stream_class: u8,
     /// Hydra Soft mode limits read-ahead to these archive types.
     soft_readahead: bool,
 }
@@ -381,6 +548,7 @@ impl File {
             id,
             cache_id,
             is_hdd,
+            stream_class: stream_class_for_path(name),
             soft_readahead: is_soft_readahead_path(name),
         }
     }
@@ -1127,29 +1295,46 @@ impl Lanes {
             }
         }
 
+        let camera_prefetch_on = camera_velocity_prefetch_enabled();
+        let camera_speed = if camera_prefetch_on { camera_speed_mps() } else { 0.0 };
+        let camera_lookahead = if camera_prefetch_on { camera_lookahead_m() } else { 0.0 };
+        let pending: usize = self
+            .lanes
+            .values()
+            .map(|lane| lane.unsubmitted.len() + lane.reads.len() + lane.running.len())
+            .sum();
+
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let key = |lane: &Lane, seq: u64, request: &QueuedRequest| {
+            let class = if camera_prefetch_on {
+                effective_request_class(lane.class, request.stream_class, camera_speed, camera_lookahead, pending)
+            } else {
+                lane.class
+            };
+            ((clock[class], class, lane.clock, seq), class)
+        };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
-        let (_, winner_id, winner_seq, winner_staging) = self
+        let (_, winner_id, winner_seq, winner_staging, winner_class) = self
             .lanes
             .iter()
-            .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
+            .filter_map(|(&id, lane)| {
+                let (seq, request, _, _) = lane.reads.front()?;
+                let (priority_key, class) = key(lane, *seq, request);
+                Some((priority_key, id, *seq, staging_bytes(request), class))
             })
-            .min_by_key(|&(k, _, _, _)| k)?;
+            .min_by_key(|candidate| candidate.0)?;
 
-        let id = if fits(winner_staging) {
+        let (id, class) = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
                 self.blocked = None;
             }
-            winner_id
+            (winner_id, winner_class)
         } else {
             // Preserve accumulated bypasses if another blocked leader takes
-            // over while `staged > 0` so alternating leaders cannot starve.
+            // over while staged bytes are nonzero so alternating leaders cannot starve.
             let bypasses = self.blocked.map_or(0, |b| b.bypasses);
             if self.blocked.is_none_or(|b| b.seq != winner_seq) {
                 self.blocked = Some(BlockedWinner {
@@ -1163,15 +1348,15 @@ impl Lanes {
                 stats::refused();
                 return None;
             }
-            let Some(bypass_id) = self
+            let Some((_, bypass_id, bypass_class)) = self
                 .lanes
                 .iter()
-                .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                .filter_map(|(&id, lane)| {
+                    let (seq, request, _, _) = lane.reads.front()?;
+                    let (priority_key, class) = key(lane, *seq, request);
+                    fits(staging_bytes(request)).then_some((priority_key, id, class))
                 })
-                .min_by_key(|&(k, _)| k)
-                .map(|(_, id)| id)
+                .min_by_key(|candidate| candidate.0)
             else {
                 self.starved = true;
                 stats::refused();
@@ -1180,10 +1365,10 @@ impl Lanes {
             if let Some(blocked) = &mut self.blocked {
                 blocked.bypasses += 1;
             }
-            bypass_id
+            (bypass_id, bypass_class)
         };
+
         let lane = self.lanes.get_mut(&id)?;
-        let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
@@ -1209,7 +1394,15 @@ impl Lanes {
     fn start_fast(&mut self) -> Option<Job> {
         let staged = self.staged;
         let staging_limit = self.staging;
-        let mut winner: Option<((u64, usize, u64, u64), u64, usize)> = None;
+        let camera_prefetch_on = camera_velocity_prefetch_enabled();
+        let camera_speed = if camera_prefetch_on { camera_speed_mps() } else { 0.0 };
+        let camera_lookahead = if camera_prefetch_on { camera_lookahead_m() } else { 0.0 };
+        let pending: usize = self
+            .lanes
+            .values()
+            .map(|lane| lane.unsubmitted.len() + lane.reads.len() + lane.running.len())
+            .sum();
+        let mut winner: Option<((u64, usize, u64, u64), u64, usize, usize)> = None;
 
         for (&id, lane) in &self.lanes {
             for (index, (seq, request, _, _)) in lane.reads.iter().take(FAST_SCAN_WINDOW).enumerate() {
@@ -1220,23 +1413,27 @@ impl Lanes {
                 if staged > 0 && staged.saturating_add(need) > staging_limit {
                     continue;
                 }
-                let key = (self.clock[lane.class], lane.class, lane.clock, *seq);
-                if winner.as_ref().is_none_or(|(best, _, _)| key < *best) {
-                    winner = Some((key, id, index));
+                let class = if camera_prefetch_on {
+                    effective_request_class(lane.class, request.stream_class, camera_speed, camera_lookahead, pending)
+                } else {
+                    lane.class
+                };
+                let key = (self.clock[class], class, lane.clock, *seq);
+                if winner.as_ref().is_none_or(|(best, _, _, _)| key < *best) {
+                    winner = Some((key, id, index, class));
                 }
                 // Keep FIFO order within each queue once an eligible entry is found.
                 break;
             }
         }
 
-        let Some((_, id, index)) = winner else {
+        let Some((_, id, index, class)) = winner else {
             if self.lanes.values().any(|lane| !lane.reads.is_empty()) {
                 self.starved = true;
             }
             return None;
         };
         let lane = self.lanes.get_mut(&id)?;
-        let class = lane.class;
         let (seq, request, queued, into) = lane.reads.remove(index)?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
@@ -1460,14 +1657,22 @@ impl Request {
 /// request is still queued or running (larp #5461).
 struct QueuedRequest {
     request: Request,
+    /// Cached file class so scheduler selection does not chase raw file pointers.
+    stream_class: Option<u8>,
 }
 
 impl QueuedRequest {
     fn new(request: Request) -> Self {
-        if let Some(file) = request.file_source() {
+        let file = request.file_source();
+        if let Some(file) = file {
             add_ref_instance(file);
         }
-        Self { request }
+        let stream_class = if request.options & MEMORY_SOURCE != 0 {
+            Some(if request.source_size <= 64 * 1024 { 2 } else { 1 })
+        } else {
+            file.map(|file| unsafe { &*file }.state.stream_class)
+        };
+        Self { request, stream_class }
     }
 
     /// Releases the held file reference early (outside the scheduler lock and
@@ -2664,5 +2869,42 @@ mod queue_tests {
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
         lanes.finish(&resumed, Ok(()));
+    }
+}
+
+
+#[cfg(test)]
+mod camera_velocity_streaming_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_gameplay_and_background_archives() {
+        assert_eq!(stream_class_for_path(r"D:\game\x64\audio.rpf"), 0);
+        assert_eq!(stream_class_for_path(r"D:\game\x64\movies.rpf"), 0);
+        assert_eq!(stream_class_for_path(r"D:\game\x64\levels.rpf"), 2);
+        assert_eq!(stream_class_for_path(r"D:\game\x64\collision\city.ybn"), 2);
+        assert_eq!(stream_class_for_path(r"D:\game\x64\props.ttpf"), 1);
+    }
+
+    #[test]
+    fn fast_camera_motion_demotes_background_but_not_world_data() {
+        assert_eq!(effective_request_class(3, Some(0), 0.0, 0.0, 10), 1);
+        assert_eq!(effective_request_class(3, Some(0), 12.0, 8.0, 10), 0);
+        assert_eq!(effective_request_class(3, Some(0), 0.0, 0.0, 65), 0);
+        assert_eq!(effective_request_class(3, Some(2), 20.0, 24.0, 100), 2);
+        assert_eq!(effective_request_class(3, None, 20.0, 24.0, 100), 3);
+    }
+
+    #[test]
+    fn camera_velocity_tracker_resets_on_first_sample_and_teleport() {
+        let mut tracker = CameraVelocityTracker::default();
+        let now = Instant::now();
+        assert_eq!(tracker.update([0.0, 0.0, 0.0], now), (0.0, 0.0));
+        let _ = tracker.update([0.5, 0.0, 0.0], now + std::time::Duration::from_millis(16));
+        let reset = tracker.update(
+            [500.0, 0.0, 0.0],
+            now + std::time::Duration::from_millis(32),
+        );
+        assert_eq!(reset, (0.0, 0.0));
     }
 }
