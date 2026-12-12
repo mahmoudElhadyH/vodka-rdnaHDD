@@ -32,9 +32,9 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'cacheDir',
-    label: 'Shader Cache Directory',
-    shortLabel: 'Cache',
-    help: 'Compiled shaders and pipeline cache',
+    label: 'Shader & DirectStorage Cache Directory',
+    shortLabel: 'Cache (SSD)',
+    help: 'Compiled shaders, pipelines, and decoded DirectStorage data. Put this folder on an SSD; the game itself can stay on an HDD.',
   },
   {
     key: 'bindings',
@@ -274,10 +274,10 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dstorageCacheGb',
     label: 'DirectStorage Cache Cap',
-    description: 'Maximum decoded data kept in the DirectStorage disk cache.',
+    description: 'Maximum decoded data kept in the DirectStorage disk cache under the Cache Directory. Default is 20 GB; use an SSD for this folder. This is a decoded-results cache, not a full copy of the game.',
     control: 'integer',
     min: 0,
-    placeholder: '256',
+    placeholder: '20',
     unit: 'GB',
   },
   {
