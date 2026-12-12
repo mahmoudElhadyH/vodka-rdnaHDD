@@ -71,7 +71,7 @@ $dataDir = if ($paths -and $paths.dataDir) { $paths.dataDir } elseif (Test-Path 
 $cacheDir = if ($paths -and $paths.cacheDir) { $paths.cacheDir } else { Join-Path $base 'cache' }
 
 # Set for this run only: a window that runs the script again starts clean.
-$names = 'LARP_FSR_PATH', 'LARP_RESOLUTION', 'LARP_FRAME_RATE', 'LARP_DATA_DIR', 'LARP_CACHE_DIR', 'LARP_DSTORAGE_WORKERS'
+$names = 'LARP_FSR_PATH', 'LARP_RESOLUTION', 'LARP_FRAME_RATE', 'LARP_DATA_DIR', 'LARP_CACHE_DIR', 'LARP_DSTORAGE_WORKERS', 'LARP_DSTORAGE_PRIO_HDD'
 $saved = @{}
 foreach ($k in $names) { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
 try {
@@ -81,18 +81,22 @@ try {
     if (-not $env:LARP_DATA_DIR) { $env:LARP_DATA_DIR = $dataDir }
     if (-not $env:LARP_CACHE_DIR) { $env:LARP_CACHE_DIR = $cacheDir }
 
-    # On rotational game drives, limit competing random reads unless the user
-    # has explicitly set LARP_DSTORAGE_WORKERS. SSDs and unknown drive types
-    # keep the core's automatic worker policy.
-    if ([string]::IsNullOrWhiteSpace($env:LARP_DSTORAGE_WORKERS)) {
-        $drive = (Split-Path -Qualifier $Game).TrimEnd(':')
-        if ($drive) {
-            $media = Get-Partition -DriveLetter $drive -ErrorAction SilentlyContinue |
-                Get-Disk -ErrorAction SilentlyContinue |
-                Select-Object -First 1 -ExpandProperty MediaType
-            if ($media -eq 'HDD') {
+    # Detect the game volume independently of the worker override. On HDD,
+    # enable Hydra Soft streaming; keep two workers as the conservative default.
+    $drive = (Split-Path -Qualifier $Game).TrimEnd(':')
+    if ($drive) {
+        $media = Get-Partition -DriveLetter $drive -ErrorAction SilentlyContinue |
+            Get-Disk -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty MediaType
+        if ($media -eq 'HDD') {
+            if ([string]::IsNullOrWhiteSpace($env:LARP_DSTORAGE_PRIO_HDD)) {
+                $env:LARP_DSTORAGE_PRIO_HDD = 'soft'
+            }
+            if ([string]::IsNullOrWhiteSpace($env:LARP_DSTORAGE_WORKERS)) {
                 $env:LARP_DSTORAGE_WORKERS = '2'
-                Write-Host 'Rotational HDD detected: using 2 DirectStorage workers (override with LARP_DSTORAGE_WORKERS).'
+                Write-Host 'Rotational HDD detected: using Hydra Soft streaming and 2 DirectStorage workers (override with LARP_DSTORAGE_WORKERS).'
+            } else {
+                Write-Host "Rotational HDD detected: Hydra Soft streaming enabled with $env:LARP_DSTORAGE_WORKERS DirectStorage workers."
             }
         }
     }
