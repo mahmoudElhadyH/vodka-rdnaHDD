@@ -16,7 +16,6 @@ static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
 /// Verified RAGE streaming-motion and pool counters for the supported game build.
 static STREAM_MOTION_SPEED_AT: AtomicUsize = AtomicUsize::new(0);
-static STREAM_MOTION_ENABLE_AT: AtomicUsize = AtomicUsize::new(0);
 static STREAM_MOTION_THRESHOLD_AT: AtomicUsize = AtomicUsize::new(0);
 static STREAM_POOL_USED_AT: AtomicUsize = AtomicUsize::new(0);
 static STREAM_POOL_BUDGET_AT: AtomicUsize = AtomicUsize::new(0);
@@ -82,22 +81,20 @@ fn predictive_texture_scale(scale: f32) -> f32 {
         return scale;
     }
     let speed_at = STREAM_MOTION_SPEED_AT.load(Ordering::Acquire);
-    let enabled_at = STREAM_MOTION_ENABLE_AT.load(Ordering::Acquire);
     let threshold_at = STREAM_MOTION_THRESHOLD_AT.load(Ordering::Acquire);
-    if speed_at == 0 || enabled_at == 0 || threshold_at == 0 {
+    if speed_at == 0 || threshold_at == 0 {
         return scale;
     }
 
     // SAFETY: these addresses come only from the exact executable's verified
     // MipCounts table, and the game image remains mapped for the run.
-    let (speed, motion_enabled, raw_threshold) = unsafe {
+    let (speed, raw_threshold) = unsafe {
         (
             (speed_at as *const f32).read_volatile(),
-            (enabled_at as *const u8).read_volatile(),
             (threshold_at as *const f32).read_volatile(),
         )
     };
-    if motion_enabled == 0 || !speed.is_finite() || speed <= 0.0 {
+    if !speed.is_finite() || speed <= 0.0 {
         return scale;
     }
     let threshold = if raw_threshold.is_finite() && raw_threshold > 0.0 {
@@ -2072,7 +2069,6 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     // Predictive streaming uses only this executable's verified motion and pool fields.
     if let Some(m) = title_hooks.mip_counts {
         STREAM_MOTION_SPEED_AT.store(base + m.motion + 0x10, Ordering::Release);
-        STREAM_MOTION_ENABLE_AT.store(base + m.motion + 0x1D, Ordering::Release);
         STREAM_MOTION_THRESHOLD_AT.store(base + m.motion + 0x30, Ordering::Release);
         STREAM_POOL_USED_AT.store(base + m.used, Ordering::Release);
         STREAM_POOL_BUDGET_AT.store(base + m.budget, Ordering::Release);
@@ -2088,7 +2084,6 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
         }
     } else {
         STREAM_MOTION_SPEED_AT.store(0, Ordering::Release);
-        STREAM_MOTION_ENABLE_AT.store(0, Ordering::Release);
         STREAM_MOTION_THRESHOLD_AT.store(0, Ordering::Release);
         STREAM_POOL_USED_AT.store(0, Ordering::Release);
         STREAM_POOL_BUDGET_AT.store(0, Ordering::Release);
