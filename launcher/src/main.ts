@@ -627,7 +627,7 @@ function ingestLogMetrics(line: LogLine): void {
     }
 
     const streamMatch = text.match(
-      /VODKA_STREAM\\s+seconds=([\\d.]+)\\s+hdd_mbps=([\\d.]+)\\s+hdd_ms=([\\d.]+)\\s+hdd_ops=(\\d+)\\s+ram_hits=(\\d+)\\s+ram_hit_mb=([\\d.]+)\\s+ssd_hits=(\\d+)\\s+ssd_misses=(\\d+)\\s+prefetch_ops=(\\d+)\\s+prefetch_mb=([\\d.]+)\\s+world=(\\d+)\\s+normal=(\\d+)\\s+background=(\\d+)\\s+waiting=(\\d+)\\s+running=(\\d+)\\s+cam_speed=([\\d.]+)\\s+lookahead=([\\d.]+)\\s+target_x=(-?[\\d.]+)\\s+target_y=(-?[\\d.]+)\\s+target_z=(-?[\\d.]+)/,
+      /VODKA_STREAM\s+seconds=([\d.]+)\s+hdd_mbps=([\d.]+)\s+hdd_ms=([\d.]+)\s+hdd_ops=(\d+)\s+ram_hits=(\d+)\s+ram_hit_mb=([\d.]+)\s+ssd_hits=(\d+)\s+ssd_misses=(\d+)\s+prefetch_ops=(\d+)\s+prefetch_mb=([\d.]+)\s+world=(\d+)\s+normal=(\d+)\s+background=(\d+)\s+waiting=(\d+)\s+running=(\d+)\s+cam_speed=([\d.]+)\s+lookahead=([\d.]+)\s+target_x=(-?[\d.]+)\s+target_y=(-?[\d.]+)\s+target_z=(-?[\d.]+)/,
     )
     if (streamMatch) {
       const value = (index: number): number => Number.parseFloat(streamMatch[index])
