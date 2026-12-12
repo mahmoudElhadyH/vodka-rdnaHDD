@@ -1930,6 +1930,17 @@ fn read_file_once(
                 }
                 continue;
             }
+            Err(error) if direct.is_some() && transient(&error) && waited < RETRY_WAITS.len() => {
+                retried(&error);
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                waited += 1;
+            }
+            Err(error) if direct.is_some() => {
+                if !entry.direct_io_disabled.swap(true, Ordering::AcqRel) {
+                    tracing::warn!(%error, "dstorage: Direct I/O read failed; switching this file to buffered reads");
+                }
+                continue;
+            }
             Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
                 retried(&error);
                 std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
