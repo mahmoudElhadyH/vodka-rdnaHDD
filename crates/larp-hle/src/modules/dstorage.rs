@@ -2243,7 +2243,10 @@ mod queue_tests {
         assert_eq!(direct_io_layout(4095, 8192), Some((0, 12288, 4095)));
         assert_eq!(direct_io_layout(0, DIRECT_IO_MAX_READ), Some((0, DIRECT_IO_MAX_READ, 0)));
         assert_eq!(direct_io_layout(1, DIRECT_IO_MAX_READ), None);
-        assert_eq!(direct_io_layout(u64::MAX, 1), None);
+        assert_eq!(
+            direct_io_layout(u64::MAX, 1),
+            Some((u64::MAX - 4095, DIRECT_IO_SECTOR, 4095))
+        );
     }
 
     #[test]
