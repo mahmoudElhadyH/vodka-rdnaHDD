@@ -598,13 +598,13 @@ export const storageTabFields: string[] = [
   'dstorageChunkKb',
   'dstorageWorldPriority',
   'dstorageCameraPrefetch',
+  'dstorageSoftBgConc',
+  'dstorageSoftMbPerFrame',
   'streamPrefetch',
   'streamPrefetchBoost',
   'streamPrefetchMemoryGuard',
   'streamPrefetchMinRamMb',
   'streamPrefetchMinVramMb',
-  'dstorageSoftBgConc',
-  'dstorageSoftMbPerFrame',
 ]
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
