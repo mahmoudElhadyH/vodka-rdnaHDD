@@ -380,6 +380,15 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
                     child.env("LARP_DSTORAGE_WORKERS", workers);
                 }
             }
+            // Direct I/O is attempted only for HDD-backed files. The runtime
+            // falls back per file if the volume or driver rejects unbuffered reads.
+            if std::env::var_os("LARP_DSTORAGE_IO").is_none() {
+                child.env("LARP_DSTORAGE_IO", "direct");
+            }
+            // Reuse the existing bounded 20 GiB SSD store for small raw HDD reads.
+            if std::env::var_os("LARP_DSTORAGE_RAW_CACHE").is_none() {
+                child.env("LARP_DSTORAGE_RAW_CACHE", "1");
+            }
         }
     }
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
