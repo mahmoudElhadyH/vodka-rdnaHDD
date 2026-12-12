@@ -272,6 +272,13 @@ pub fn run(
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
+    // Set the viewport reader independently of the upscaler so HDD streaming
+    // can sample camera motion even when frame generation is not requested.
+    if crate::hooks::camera_source(&hash, image.base()) {
+        tracing::info!("camera viewport source available for streaming prefetch");
+    } else if larp_hle::modules::dstorage::camera_velocity_prefetch_enabled() {
+        tracing::warn!("camera-velocity streaming prefetch unavailable: no viewport record hook for this title build");
+    }
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
@@ -419,8 +426,6 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     }
     let hooked = crate::hooks::upscaler_mode(image.base(), &mode);
     if hooked {
-        // Frame generation goes by the upscaler dispatch's inputs.
-        crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: DLSS's where Streamline is set up,
         // AMD's where its runtime loads (`larp_hle::ffx::prepare`).
         for line in larp_hle::dlssfg::prepare() {
