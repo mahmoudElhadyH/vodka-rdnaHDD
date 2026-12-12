@@ -2669,7 +2669,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
                 let slice = &mut out[done..done + chunk_len];
                 let chunk_offset = request.offset + done as u64;
 
-                if use_readahead && slice.len() <= HDD_READAHEAD_MAX_REQ {
+                if use_readahead && slice.len() <= hdd_read_ahead_max_request() {
                     let cached = hdd_read_ahead()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -2693,7 +2693,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
                         }
                         result
                     };
-                    let result = if use_readahead && slice.len() <= HDD_READAHEAD_MAX_REQ {
+                    let result = if use_readahead && slice.len() <= hdd_read_ahead_max_request() {
                         hdd_read_ahead()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -3138,11 +3138,13 @@ mod camera_velocity_streaming_tests {
 
     #[test]
     fn fast_camera_motion_demotes_background_but_not_world_data() {
-        assert_eq!(effective_request_class(3, Some(0), 0.0, 0.0, 10), 1);
-        assert_eq!(effective_request_class(3, Some(0), 12.0, 8.0, 10), 0);
-        assert_eq!(effective_request_class(3, Some(0), 0.0, 0.0, 65), 0);
-        assert_eq!(effective_request_class(3, Some(2), 20.0, 24.0, 100), 3);
-        assert_eq!(effective_request_class(3, None, 20.0, 24.0, 100), 3);
+        assert_eq!(effective_request_class(3, Some(0), true, true, 0.0, 0.0, 10), 1);
+        assert_eq!(effective_request_class(3, Some(0), true, true, 12.0, 8.0, 10), 0);
+        assert_eq!(effective_request_class(3, Some(0), true, true, 0.0, 0.0, 65), 0);
+        assert_eq!(effective_request_class(3, Some(2), true, false, 20.0, 24.0, 100), 3);
+        assert_eq!(effective_request_class(3, Some(2), false, false, 20.0, 24.0, 100), 3);
+        assert_eq!(effective_request_class(3, None, true, false, 20.0, 24.0, 100), 3);
+        assert_eq!(effective_request_class(3, Some(2), false, false, 0.0, 0.0, 0), 3);
     }
 
     #[test]
