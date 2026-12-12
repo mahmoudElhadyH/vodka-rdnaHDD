@@ -370,12 +370,18 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if kind == Kind::Play {
         let rotational = rotational_game_drive(&paths.game_dir);
         if rotational == Some(true) {
-            // Activate Hydra Soft HDD streaming even when the user overrides
-            // the worker count from PowerShell or another launcher environment.
+            // Soft is the conservative default. When the user explicitly selects
+            // Full, leave worker count unset so the runtime can apply its RAM-aware
+            // Full policy (rather than overriding it with the Soft two-worker cap).
+            let requested_mode = std::env::var("LARP_DSTORAGE_PRIO_HDD")
+                .unwrap_or_else(|_| "soft".to_owned())
+                .trim()
+                .to_ascii_lowercase();
             if std::env::var_os("LARP_DSTORAGE_PRIO_HDD").is_none() {
                 child.env("LARP_DSTORAGE_PRIO_HDD", "soft");
             }
-            if std::env::var_os("LARP_DSTORAGE_WORKERS").is_none() {
+            let full_mode = matches!(requested_mode.as_str(), "1" | "full");
+            if !full_mode && std::env::var_os("LARP_DSTORAGE_WORKERS").is_none() {
                 if let Some(workers) = automatic_dstorage_workers(rotational, false) {
                     child.env("LARP_DSTORAGE_WORKERS", workers);
                 }
