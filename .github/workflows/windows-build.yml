@@ -54,7 +54,9 @@ jobs:
           }
           Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
           $compiler = Get-ChildItem -LiteralPath $destination -Filter dxc.exe -Recurse -File |
-              Where-Object { $_.FullName -match '[\\\\/]bin[\\\\/]x64[\\\\/]dxc\\.exe
+              Where-Object { $_.Directory.Name -eq 'x64' -and $_.Directory.Parent.Name -eq 'bin' } |
+              Select-Object -First 1
+          if (-not $compiler) { throw 'The verified DXC archive did not contain bin/x64/dxc.exe.' }
           "DXC=$($compiler.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           & $compiler.FullName -help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "DXC failed to start: $($compiler.FullName)" }
