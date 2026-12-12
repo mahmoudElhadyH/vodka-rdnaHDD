@@ -1,9 +1,10 @@
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -281,6 +282,57 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
+/// Returns whether the game folder is on a rotational HDD. Unknown and
+/// unsupported media are deliberately left to the upstream worker policy.
+fn query_rotational_game_drive(game_dir: &Path) -> Option<bool> {
+    let path = game_dir.to_string_lossy();
+    let bytes = path.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let letter = (bytes[0] as char).to_ascii_uppercase();
+    let script = format!(
+        "$disk = Get-Partition -DriveLetter '{letter}' -ErrorAction Stop | Get-Disk -ErrorAction Stop | Select-Object -First 1; \
+         if ($null -eq $disk) {{ 'UNKNOWN' }} \
+         elseif ($disk.MediaType -eq 'HDD') {{ 'HDD' }} \
+         elseif ($disk.MediaType -eq 'SSD') {{ 'SSD' }} \
+         else {{ 'UNKNOWN' }}"
+    );
+    let output = command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    match String::from_utf8_lossy(&output.stdout).trim().to_ascii_uppercase().as_str() {
+        "HDD" => Some(true),
+        "SSD" => Some(false),
+        _ => None,
+    }
+}
+
+fn rotational_game_drive(game_dir: &Path) -> Option<bool> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<bool>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(found) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(game_dir) {
+        return *found;
+    }
+    let found = query_rotational_game_drive(game_dir);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(game_dir.to_owned(), found);
+    found
+}
+
+/// Limit concurrent reads on rotational media to reduce competing random I/O.
+/// The value is only a conservative default; users can override it with
+/// LARP_DSTORAGE_WORKERS. SSD and unknown media retain upstream auto-tuning.
+fn automatic_dstorage_workers(is_hdd: Option<bool>, has_user_override: bool) -> Option<&'static str> {
+    (!has_user_override && is_hdd == Some(true)).then_some("2")
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
@@ -315,6 +367,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
         .env("LARP_CACHE_DIR", &paths.cache_dir);
+    if kind == Kind::Play && std::env::var_os("LARP_DSTORAGE_WORKERS").is_none() {
+        if let Some(workers) = automatic_dstorage_workers(rotational_game_drive(&paths.game_dir), false) {
+            child.env("LARP_DSTORAGE_WORKERS", workers);
+        }
+    }
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
         if !paths.shader_replace.is_dir() {
             anyhow::bail!(
@@ -1381,6 +1438,14 @@ mod tests {
     }
 
     #[test]
+    fn rotational_media_gets_a_conservative_worker_cap_only_without_override() {
+        assert_eq!(automatic_dstorage_workers(Some(true), false), Some("2"));
+        assert_eq!(automatic_dstorage_workers(Some(false), false), None);
+        assert_eq!(automatic_dstorage_workers(None, false), None);
+        assert_eq!(automatic_dstorage_workers(Some(true), true), None);
+    }
+
+    #[test]
     fn unmanaged_larp_overrides_pass_through() {
         for key in [
             "LARP_PIPELINE_WORKERS",
@@ -1389,6 +1454,7 @@ mod tests {
             "LARP_SLFG_NO_CAMERA",
             "LARP_SHADER_OPT",
             "LARP_NO_MODS",
+            "LARP_DSTORAGE_WORKERS",
         ] {
             assert!(!is_managed_larp_env(key), "{key} is a user override and must not be cleared");
         }
