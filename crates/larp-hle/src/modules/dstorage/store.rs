@@ -335,8 +335,8 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             index_end: HEADER,
         });
     }
-    let data_len = data.metadata()?.len();
-    let index_len = index.metadata()?.len();
+    let mut data_len = data.metadata()?.len();
+    let mut index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
     let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
     let (mut data_end, mut bad) = (HEADER, 0u64);
@@ -371,7 +371,25 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         remaining -= take;
         at += bytes as u64;
     }
-    let index_end = HEADER + (whole * INDEX_RECORD) as u64;
+    let mut index_end = HEADER + (whole * INDEX_RECORD) as u64;
+    if data_end > store.cap {
+        // A prior build may have used a larger default cap. Reset the old
+        // append-only cache rather than allowing it to keep occupying the SSD.
+        data.set_len(HEADER)?;
+        index.set_len(HEADER)?;
+        write_all_at(&data, &header, 0)?;
+        write_all_at(&index, &header, 0)?;
+        map.clear();
+        data_end = HEADER;
+        index_end = HEADER;
+        data_len = HEADER;
+        index_len = HEADER;
+        tracing::warn!(
+            dir = %dir.display(),
+            cap_gb = store.cap >> 30,
+            "dstorage store: previous cache exceeded the new cap; cleared it"
+        );
+    }
     if index_len > index_end {
         index.set_len(index_end)?;
     }
