@@ -306,7 +306,9 @@ impl File {
 
     fn reader(&self) -> Option<(std::fs::File, bool)> {
         if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-            return Some(reader);
+            if !reader.1 || !self.direct_disabled.load(Ordering::Acquire) {
+                return Some(reader);
+            }
         }
         if self.no_readers.load(Ordering::Relaxed) {
             return None;
@@ -1494,6 +1496,79 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
     Ok(Cow::Owned(bytes))
 }
 
+/// A read through an overlapped handle, waited for. Used with NO_BUFFERING
+/// handles so every operation has a stable buffer and OVERLAPPED until done.
+fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    struct Event(HANDLE);
+    impl Drop for Event {
+        fn drop(&mut self) {
+            // SAFETY: this thread-local event is owned by this wrapper.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    thread_local! {
+        static DONE: Event = Event(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+    }
+    DONE.with(|done| {
+        if done.0.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut overlapped = OVERLAPPED { hEvent: done.0, ..Default::default() };
+        overlapped.Anonymous.Anonymous.Offset = offset as u32;
+        overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+        let len = out.len().min(1 << 30) as u32;
+        let mut n = 0;
+        // SAFETY: output and OVERLAPPED remain alive until GetOverlappedResult completes.
+        let mut read = unsafe {
+            ReadFile(file.as_raw_handle(), out.as_mut_ptr(), len, std::ptr::null_mut(), &mut overlapped)
+        } != 0;
+        let mut error = std::io::Error::last_os_error();
+        if read || error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+            // SAFETY: waits for the read using the same live OVERLAPPED.
+            read = unsafe { GetOverlappedResult(file.as_raw_handle(), &overlapped, &mut n, 1) } != 0;
+            error = std::io::Error::last_os_error();
+        }
+        match error.raw_os_error() {
+            _ if read => Ok(n as usize),
+            Some(code) if code == ERROR_HANDLE_EOF as i32 => Ok(0),
+            _ => Err(error),
+        }
+    })
+}
+
+/// Reads sector-aligned regions through a direct-I/O handle, copying only the
+/// requested bytes to the caller's possibly unaligned buffer.
+fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    const SECTOR: usize = 4096;
+    const MOST: usize = 1 << 20;
+    let sector = SECTOR as u64;
+    if offset.is_multiple_of(sector)
+        && out.len().is_multiple_of(SECTOR)
+        && (out.as_ptr() as usize).is_multiple_of(SECTOR)
+    {
+        return read_overlapped(file, out, offset);
+    }
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; MOST + SECTOR]);
+    }
+    BUFFER.with(|cell| {
+        let mut buffer = cell.borrow_mut();
+        let skip = buffer.as_ptr().align_offset(SECTOR);
+        let before = (offset % sector) as usize;
+        let len = (before + out.len()).next_multiple_of(SECTOR).min(MOST);
+        let aligned = &mut buffer[skip..skip + len];
+        let read = read_overlapped(file, aligned, offset - before as u64)?;
+        let n = read.saturating_sub(before).min(out.len());
+        out[..n].copy_from_slice(&aligned[before..before + n]);
+        Ok(n)
+    })
+}
+
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read");
@@ -1527,7 +1602,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let owned = entry.reader();
-    let file = owned.as_ref().unwrap_or(&entry.file);
+    let (file, direct) = owned.as_ref().map_or((&entry.file, false), |(file, direct)| (file, *direct));
     let mut done = 0;
     let mut waited = 0;
     let result = if hdd::enabled(entry.is_hdd) {
@@ -1535,10 +1610,16 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         // its monotonic cache ID cannot alias a later file after allocator reuse.
         let file_id = entry.cache_id;
         let class = hdd::classify_path(&entry.name);
-        hdd::read_at(file_id, class, request.offset, out, |buf, at| {
+        let read = hdd::read_at(file_id, class, request.offset, out, |buf, at| {
             let mut local_done = 0;
             while local_done < buf.len() {
-                match file.seek_read(&mut buf[local_done..], at + local_done as u64) {
+                let target = &mut buf[local_done..];
+                let result = if direct {
+                    read_direct(file, target, at + local_done as u64)
+                } else {
+                    file.seek_read(target, at + local_done as u64)
+                };
+                match result {
                     Ok(0) => return if local_done == 0 { Ok(0) } else { Ok(local_done) },
                     Ok(n) => local_done += n,
                     Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
@@ -1550,7 +1631,31 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
                 }
             }
             Ok(local_done)
-        }).map_err(|error| if error.kind() == std::io::ErrorKind::UnexpectedEof { END_OF_FILE } else { from_win32(&error) })
+        });
+        let read = match (direct, read) {
+            (true, Err(error)) if error.kind() != std::io::ErrorKind::UnexpectedEof => {
+                entry.direct_disabled.store(true, Ordering::Release);
+                tracing::warn!(%error, path = %entry.name, "dstorage: Direct I/O read failed; retrying through buffered I/O");
+                hdd::read_at(file_id, class, request.offset, out, |buf, at| {
+                    let mut local_done = 0;
+                    while local_done < buf.len() {
+                        match entry.file.seek_read(&mut buf[local_done..], at + local_done as u64) {
+                            Ok(0) => return if local_done == 0 { Ok(0) } else { Ok(local_done) },
+                            Ok(n) => local_done += n,
+                            Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
+                                retried(&error);
+                                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                                waited += 1;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Ok(local_done)
+                })
+            }
+            (_, result) => result,
+        };
+        read.map_err(|error| if error.kind() == std::io::ErrorKind::UnexpectedEof { END_OF_FILE } else { from_win32(&error) })
     } else {
         loop {
             if done == out.len() { break Ok(()); }
