@@ -14,6 +14,25 @@ const MAX_REQUEST: usize = 128 * 1024;
 const PREEMPT: usize = 512 * 1024;
 const ALIGN: u64 = !4095;
 
+/// Classifies the archive path into HDD scheduling bands: 0 background media,
+/// 2 urgent world/collision data, 1 normal assets. Conservative by design.
+pub(crate) fn classify_path(path: &str) -> u8 {
+    let lower = path.to_ascii_lowercase();
+    let file = lower.rsplit(['\\\\', '/']).next().unwrap_or("");
+    if ["audio.rpf", "movies.rpf", "speech.rpf", "radio.rpf"].contains(&file)
+        || file.starts_with("sfx") || file.starts_with("cutscene") || file.starts_with("anim")
+    {
+        return 0;
+    }
+    if ["levels.rpf", "navmeshes.rpf", "data.rpf", "packs.rpf", "script.rpf", "common.rpf"].contains(&file)
+        || lower.contains("collision") || lower.contains("bounds") || lower.contains("roads")
+        || lower.contains("navmesh") || file.ends_with(".ybn") || file.ends_with(".ybd")
+    {
+        return 2;
+    }
+    1
+}
+
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
