@@ -7,7 +7,9 @@
 //! allocated lazily, keyed by the lifetime-stable DirectStorage file object and
 //! aligned to 4 KiB. Requests larger than 128 KiB bypass read-ahead.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const SLOTS: usize = 16;
 const BLOCK: usize = 256 * 1024;
@@ -59,7 +61,7 @@ pub(crate) fn classify_path(path: &str) -> u8 {
 }
 
 #[derive(Clone, Copy)]
-enum Mode { Auto, Force, Full, Off }
+enum Mode { Auto, Soft, Force, Full, Off }
 
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
@@ -126,7 +128,7 @@ fn drive_is_hdd(path: &std::path::Path) -> Option<bool> {
 }
 
 pub(crate) fn enabled(is_hdd: bool) -> bool {
-    let on = match mode() { Mode::Auto => is_hdd, Mode::Force | Mode::Full => true, Mode::Off => false };
+    let on = match mode() { Mode::Auto | Mode::Soft | Mode::Full => is_hdd, Mode::Force => true, Mode::Off => false };
     if on {
         static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -147,6 +149,80 @@ pub(crate) fn raw_cache_enabled() -> bool {
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
     })
+}
+
+static CACHE_ON_SSD: AtomicBool = AtomicBool::new(false);
+
+/// The persistent raw cache is only useful when its backing volume is an SSD.
+pub(crate) fn cache_dir_is_ssd(path: &std::path::Path) -> Option<bool> {
+    let path = std::fs::canonicalize(path).ok()?;
+    drive_is_hdd(&path).map(|is_hdd| !is_hdd)
+}
+
+pub(crate) fn set_cache_dir_ssd(is_ssd: bool) {
+    CACHE_ON_SSD.store(is_ssd, Ordering::Release);
+}
+
+pub(crate) fn use_stream_motion(address: usize) {
+    STREAM_MOTION.store(address, Ordering::Release);
+}
+
+static STREAM_MOTION: AtomicUsize = AtomicUsize::new(0);
+
+/// Reads the title's verified stream-motion speed (+0x10) when the build table
+/// has supplied its global. A missing or invalid sample safely means "slow".
+fn camera_speed_mps() -> f32 {
+    let address = STREAM_MOTION.load(Ordering::Acquire);
+    if address == 0 {
+        return 0.0;
+    }
+    // SAFETY: the address comes from the hash-verified title table and points
+    // to the live stream-motion structure in the mapped executable's data.
+    let speed = unsafe { ((address + 0x10) as *const f32).read_volatile() };
+    if speed.is_finite() && speed >= 0.0 { speed.min(500.0) } else { 0.0 }
+}
+
+fn soft_throttle_enabled() -> bool {
+    matches!(mode(), Mode::Soft | Mode::Full)
+}
+
+/// Soft mode limits low-priority disk traffic to an 8 MiB / 50 ms window
+/// while the camera is moving quickly. Urgent collision/world reads bypass it.
+struct Throttle {
+    started: Instant,
+    bytes: [u64; 2],
+}
+
+static THROTTLE: OnceLock<(Mutex<Throttle>, Condvar)> = OnceLock::new();
+
+fn throttle(class: u8, bytes: usize) {
+    if class >= 2 || !soft_throttle_enabled() || camera_speed_mps() < 8.0 {
+        return;
+    }
+    const WINDOW: Duration = Duration::from_millis(50);
+    const CAP: u64 = 8 << 20;
+    let (lock, wake) = THROTTLE.get_or_init(|| (
+        Mutex::new(Throttle { started: Instant::now(), bytes: [0; 2] }),
+        Condvar::new(),
+    ));
+    let lane = usize::from(class == 0);
+    let ask = bytes as u64;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let elapsed = state.started.elapsed();
+        if elapsed >= WINDOW {
+            state.started = Instant::now();
+            state.bytes = [0; 2];
+        }
+        if state.bytes[lane].saturating_add(ask) <= CAP {
+            state.bytes[lane] += ask;
+            return;
+        }
+        let remaining = WINDOW.saturating_sub(state.started.elapsed());
+        let (next, _) = wake.wait_timeout(state, remaining.max(Duration::from_millis(1)))
+            .unwrap_or_else(|e| e.into_inner());
+        state = next;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -310,7 +386,7 @@ pub(crate) fn read_at(
     while done < out.len() {
         let len = (out.len() - done).min(PREEMPT);
         let at = offset + done as u64;
-        let _guard = acquire(class, file_id, at);
+        throttle(class, len);\n        let _guard = acquire(class, file_id, at);
         let mut chunk_done = 0usize;
         while chunk_done < len {
             let ask = (len - chunk_done).min(MAX_REQUEST);
