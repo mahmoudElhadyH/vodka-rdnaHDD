@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -158,7 +158,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id));
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id, &name));
     put(out, file)
 }
 
@@ -276,17 +276,24 @@ struct File {
     /// serialize on Windows' kernel `FILE_OBJECT` lock (#3951, ~4x faster).
     readers: Mutex<Vec<std::fs::File>>,
     no_readers: AtomicBool,
+    /// Unique per-open-file key; unlike the COM pointer it cannot alias after allocator reuse.
+    cache_id: u64,
+    /// Original path, used to assign conservative HDD request priority.
+    name: Box<str>,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
 }
 
 impl File {
-    fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
+    fn new(file: std::fs::File, id: Option<store::FileId>, name: &str) -> Self {
+        static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
         Self {
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
+            cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed).max(1),
+            name: name.to_lowercase().into_boxed_str(),
             id,
         }
     }
@@ -1475,8 +1482,9 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let result = if hdd::enabled() {
         // The DirectStorage file object is reference-held for the whole job,
         // so its address is a stable per-open-file key for the bounded cache.
-        let file_id = request.source as usize as u64;
-        hdd::read_at(file_id, 1, request.offset, out, |buf, at| {
+        let file_id = entry.cache_id;
+        let class = hdd::classify_path(&entry.name);
+        hdd::read_at(file_id, class, request.offset, out, |buf, at| {
             let mut local_done = 0;
             while local_done < buf.len() {
                 match file.seek_read(&mut buf[local_done..], at + local_done as u64) {
