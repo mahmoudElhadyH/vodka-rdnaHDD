@@ -301,7 +301,7 @@ fn throttle(class: u8, bytes: usize) {
         return;
     }
     const WINDOW: Duration = Duration::from_millis(50);
-    const CAP: u64 = 8 << 20;
+    const CAPS: [u64; 2] = [8 << 20, 2 << 20];
     let (lock, wake) = THROTTLE.get_or_init(|| (
         Mutex::new(Throttle { started: Instant::now(), bytes: [0; 2] }),
         Condvar::new(),
@@ -315,7 +315,7 @@ fn throttle(class: u8, bytes: usize) {
             state.started = Instant::now();
             state.bytes = [0; 2];
         }
-        if state.bytes[lane].saturating_add(ask) <= CAP {
+        if state.bytes[lane].saturating_add(ask) <= CAPS[lane] {
             state.bytes[lane] += ask;
             return;
         }
