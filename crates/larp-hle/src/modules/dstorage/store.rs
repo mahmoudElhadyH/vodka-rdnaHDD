@@ -59,7 +59,8 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
-const DEFAULT_CAP_GB: u64 = 256;
+const DEFAULT_CAP_GB: u64 = 8;
+const KEEP_FREE_BYTES: u64 = 5 << 30;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are merged with their record header into one write.
@@ -170,6 +171,18 @@ struct Entry {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
+fn available_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: path is NUL-terminated UTF-16 and all output pointers are valid.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free)
+    };
+    (ok != 0).then_some(available)
+}
+
 fn parse_cap_bytes(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_CAP_GB)
@@ -179,7 +192,26 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
-    let cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
+    // Raw streaming cache is enabled only when this store is on an SSD. The
+    // decoded BCPack store remains available on either drive.
+    let _ = std::fs::create_dir_all(&dir);
+    let cache_ssd = super::hdd::cache_dir_is_ssd(&dir).unwrap_or(false);
+    super::hdd::set_cache_dir_ssd(cache_ssd);
+    if !cache_ssd {
+        tracing::info!(dir = %dir.display(), "dstorage: raw SSD stream cache disabled (cache directory is not confirmed on an SSD)");
+    }
+    let requested_cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
+    let available = available_bytes(&dir);
+    let cap = available
+        .map(|bytes| requested_cap.min(bytes.saturating_sub(KEEP_FREE_BYTES)))
+        .unwrap_or(requested_cap);
+    tracing::info!(
+        dir = %dir.display(),
+        requested_gb = requested_cap >> 30,
+        effective_gb = cap >> 30,
+        available_gb = available.unwrap_or(0) >> 30,
+        "dstorage: bounded persistent cache capacity"
+    );
     let store = Store::new(&dir, cap);
     if STORE.set(store).is_err() {
         return;
@@ -188,6 +220,15 @@ pub(crate) fn open(dir: PathBuf) {
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
+            crate::modules::placement::bind_background_ecores(true);
+            #[cfg(windows)]
+            // SAFETY: pseudo-handle refers to this newly spawned cache-writer thread.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                );
+            }
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {
@@ -294,8 +335,8 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             index_end: HEADER,
         });
     }
-    let data_len = data.metadata()?.len();
-    let index_len = index.metadata()?.len();
+    let mut data_len = data.metadata()?.len();
+    let mut index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
     let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
     let (mut data_end, mut bad) = (HEADER, 0u64);
@@ -330,7 +371,25 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         remaining -= take;
         at += bytes as u64;
     }
-    let index_end = HEADER + (whole * INDEX_RECORD) as u64;
+    let mut index_end = HEADER + (whole * INDEX_RECORD) as u64;
+    if data_end > store.cap {
+        // A prior build may have used a larger default cap. Reset the old
+        // append-only cache rather than allowing it to keep occupying the SSD.
+        data.set_len(HEADER)?;
+        index.set_len(HEADER)?;
+        write_all_at(&data, &header, 0)?;
+        write_all_at(&index, &header, 0)?;
+        map.clear();
+        data_end = HEADER;
+        index_end = HEADER;
+        data_len = HEADER;
+        index_len = HEADER;
+        tracing::warn!(
+            dir = %dir.display(),
+            cap_gb = store.cap >> 30,
+            "dstorage store: previous cache exceeded the new cap; cleared it"
+        );
+    }
     if index_len > index_end {
         index.set_len(index_end)?;
     }
@@ -535,6 +594,20 @@ impl Key {
         }
         Key(key)
     }
+
+    fn raw_block(file: &FileId, offset: u64, len: usize) -> Key {
+        let mut key = [0u8; KEY];
+        let words = [file.path_hash, file.size, file.time, offset];
+        for (i, w) in words.iter().enumerate() {
+            key[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        let len = len as u32;
+        let small = [len, 0, len, 0];
+        for (i, w) in small.iter().enumerate() {
+            key[32 + i * 4..36 + i * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        Key(key)
+    }
 }
 
 /// A request the store could serve or keep.
@@ -543,12 +616,40 @@ pub(crate) struct Wanted<'a> {
     file: &'a FileId,
 }
 
+/// Reads a previously predicted, SSD-backed source block. The returned
+/// length is the bytes that exist before EOF, bounded by `max_len`.
+pub(crate) fn raw_block<'a>(file: &'a FileId, offset: u64, max_len: usize) -> Option<Stored> {
+    if !super::hdd::raw_cache_enabled() || max_len == 0 || max_len > 256 * 1024 || offset >= file.size {
+        return None;
+    }
+    let len = file.size.saturating_sub(offset).min(max_len as u64) as usize;
+    let wanted = Wanted { key: Key::raw_block(file, offset, len), file };
+    let stored = wanted.get()?;
+    (stored.bytes().len() == len).then_some(stored)
+}
+
+/// Queues a predicted raw source block in the same bounded SSD store used by
+/// decoded BCPack results. A full queue/cap simply drops this warm-cache copy.
+pub(crate) fn keep_raw_block(file: &FileId, offset: u64, bytes: &[u8]) {
+    if !super::hdd::raw_cache_enabled() || bytes.is_empty() || bytes.len() > 256 * 1024
+        || offset.checked_add(bytes.len() as u64).is_none_or(|end| end > file.size)
+    {
+        return;
+    }
+    let wanted = Wanted { key: Key::raw_block(file, offset, bytes.len()), file };
+    if let Some(kept) = wanted.keep(bytes) {
+        wanted.put(kept);
+    }
+}
+
 /// The store's interest in a request: a BCPack request (with or without
 /// zlib) from a file the store can tell apart, while the store is open.
 /// zlib alone is not stored: its inflate is a small part of the requests'
 /// time, and a hit would read more bytes than the source it saves.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    if request.options & BCPACK == 0
+        && (!super::hdd::raw_cache_enabled() || request.source_size > 256 * 1024)
+    {
         return None;
     }
     match STATE.load(Acquire) {
@@ -866,6 +967,18 @@ mod tests {
             size: 123_456,
             time: 789_012,
         }
+    }
+
+    #[test]
+    fn predicted_raw_block_keys_follow_file_version_offset_and_length() {
+        let file = fake_file("G:\\data\\textures.rpf");
+        let first = Key::raw_block(&file, 0, 256 * 1024);
+        assert_eq!(first, Key::raw_block(&file, 0, 256 * 1024));
+        assert_ne!(first, Key::raw_block(&file, 256 * 1024, 256 * 1024));
+        assert_ne!(first, Key::raw_block(&file, 0, 128 * 1024));
+        let mut changed = fake_file("G:\\data\\textures.rpf");
+        changed.time += 1;
+        assert_ne!(first, Key::raw_block(&changed, 0, 256 * 1024));
     }
 
     fn fake_key(file: &FileId, offset: u64, len: u32) -> Key {

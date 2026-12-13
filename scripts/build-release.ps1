@@ -214,6 +214,11 @@ Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $bui
 # No replacement shaders in this repository or its release: the launcher and play.ps1 download
 # VODKA v0.6.1's own (scripts/shader-pack.sha256 lists them). Only that list is shipped.
 $shaderFiles = @()
+$shaderManifest = Join-Path $repo 'scripts\shader-pack.sha256'
+$shaderAssetCount = @(Get-Content -LiteralPath $shaderManifest | Where-Object { $_ -match '^[0-9A-Fa-f]{64}\s+[0-9a-z.]+$' }).Count
+if ($shaderAssetCount -eq 0) {
+    throw "No hash-pinned replacement shader assets were found in '$shaderManifest'."
+}
 
 
 $package = 'vodka-rdna-win64'
@@ -383,4 +388,4 @@ try {
 }
 
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
-Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($(@($shaderFiles).Count) shader files)."
+Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId (0 bundled shader binaries; $shaderAssetCount hash-pinned shader assets are downloaded during setup)."
