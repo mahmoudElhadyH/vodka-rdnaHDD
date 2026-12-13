@@ -397,6 +397,8 @@ const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
+/// How far urgent-only and fast-only workers scan past a blocked queue head.
+const HDD_POLICY_SCAN: usize = 64;
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -674,6 +676,25 @@ fn worker_can_take(policy: hdd::WorkerPolicy, queued: &QueuedRequest) -> bool {
     }
 }
 
+fn eligible_candidate(
+    lane: &Lane,
+    policy: hdd::WorkerPolicy,
+) -> Option<(usize, u64, u64)> {
+    let scan = if policy == hdd::WorkerPolicy::Any {
+        1
+    } else {
+        HDD_POLICY_SCAN
+    };
+    lane.reads
+        .iter()
+        .take(scan)
+        .enumerate()
+        .find_map(|(index, (seq, request, _, _))| {
+            worker_can_take(policy, request)
+                .then_some((index, *seq, staging_bytes(request)))
+        })
+}
+
 impl Lanes {
     /// Default worker policy: no HDD lane split. Tests and callers that need
     /// all queued requests retain the original scheduler behavior.
@@ -687,12 +708,11 @@ impl Lanes {
     /// available for SSD, memory and decoded-cache hits.
     fn start_for(&mut self, policy: hdd::WorkerPolicy) -> Option<Job> {
         if let Some(blocked) = self.blocked {
-            let still_front = self
+            let still_queued = self
                 .lanes
                 .get(&blocked.lane)
-                .and_then(|l| l.reads.front())
-                .is_some_and(|(seq, ..)| *seq == blocked.seq);
-            if !still_front {
+                .is_some_and(|lane| lane.reads.iter().any(|(seq, ..)| *seq == blocked.seq));
+            if !still_queued {
                 self.blocked = None;
             }
         }
@@ -703,23 +723,20 @@ impl Lanes {
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
-        let (_, winner_id, winner_seq, winner_staging) = self
+        let (_, winner_id, winner_seq, winner_index, winner_staging) = self
             .lanes
             .iter()
-            .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                if !worker_can_take(policy, req) {
-                    return None;
-                }
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
+            .filter_map(|(&id, lane)| {
+                let (index, seq, bytes) = eligible_candidate(lane, policy)?;
+                Some((key(lane, seq), id, seq, index, bytes))
             })
-            .min_by_key(|&(k, _, _, _)| k)?;
+            .min_by_key(|&(k, _, _, _, _)| k)?;
 
-        let id = if fits(winner_staging) {
+        let (id, read_index) = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
                 self.blocked = None;
             }
-            winner_id
+            (winner_id, winner_index)
         } else {
             // Preserve accumulated bypasses if another blocked leader takes
             // over while `staged > 0` so alternating leaders cannot starve.
@@ -736,16 +753,14 @@ impl Lanes {
                 stats::refused();
                 return None;
             }
-            let Some(bypass_id) = self
+            let Some((_, bypass_id, bypass_index)) = self
                 .lanes
                 .iter()
-                .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    (worker_can_take(policy, req) && fits(staging_bytes(req)))
-                        .then_some((key(l, *seq), id))
+                .filter_map(|(&id, lane)| {
+                    let (index, seq, bytes) = eligible_candidate(lane, policy)?;
+                    fits(bytes).then_some((key(lane, seq), id, index))
                 })
-                .min_by_key(|&(k, _)| k)
-                .map(|(_, id)| id)
+                .min_by_key(|&(k, _, _)| k)
             else {
                 self.starved = true;
                 stats::refused();
@@ -754,11 +769,11 @@ impl Lanes {
             if let Some(blocked) = &mut self.blocked {
                 blocked.bypasses += 1;
             }
-            bypass_id
+            (bypass_id, bypass_index)
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (seq, request, queued, into) = lane.reads.remove(read_index)?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
