@@ -74,8 +74,8 @@ fn mode() -> Mode {
     })
 }
 
-/// Auto-detects the backing physical drive once when a DirectStorage file opens.
-/// LARP_DSTORAGE_HDD=1 forces the HDD path; 0 disables it; unset/auto detects.
+/// Selects HDD behavior: auto detects, soft adds background throttling, full
+/// adds Direct I/O/raw cache/stream-distance bias, 1 forces scheduling, and 0 disables it.
 pub(crate) fn file_is_hdd(file: &std::fs::File) -> Option<bool> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
@@ -140,11 +140,8 @@ pub(crate) fn enabled(is_hdd: bool) -> bool {
     on
 }
 
-/// Enables persistent raw-read caching through the existing bounded store.
-/// The launcher supplies the cache directory; the cache is enabled only in full
-/// mode (or by explicit override) and only when that directory is on an SSD.
-/// Direct I/O is used only for detected HDDs in full mode. A failed open or
-/// read falls back to the ordinary buffered handle for that file.
+/// Direct I/O is used only for detected HDDs. A failed open or read falls
+/// back to the ordinary buffered handle for that file.
 pub(crate) fn direct_io_enabled(is_hdd: bool) -> bool {
     if !is_hdd {
         return false;
@@ -156,6 +153,8 @@ pub(crate) fn direct_io_enabled(is_hdd: bool) -> bool {
     }
 }
 
+/// Enables persistent raw-read caching through the existing bounded store.
+/// It is active only when the configured cache directory is confirmed on SSD.
 pub(crate) fn raw_cache_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
