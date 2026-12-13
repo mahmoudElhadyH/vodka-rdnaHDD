@@ -143,7 +143,7 @@ pub(crate) fn enabled(is_hdd: bool) -> bool {
 /// Direct I/O is used only for detected HDDs. A failed open or read falls
 /// back to the ordinary buffered handle for that file.
 pub(crate) fn direct_io_enabled(is_hdd: bool) -> bool {
-    if !is_hdd {
+    if !is_hdd || !enabled(is_hdd) {
         return false;
     }
     match std::env::var("LARP_DSTORAGE_DIRECT_IO").ok().as_deref().map(str::trim) {
