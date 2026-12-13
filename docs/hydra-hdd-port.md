@@ -24,6 +24,8 @@ BCPack store, mip landing, or destination tracking.
   reads (up to 256 KiB) when the game's source is on an HDD and the configured
   cache directory is confirmed to be on an SSD. The existing decoded BCPack
   cache remains in place; raw cache misses do not wait for the background writer.
+  The shared store defaults to 8 GiB and preserves at least 5 GiB of free space
+  on the cache volume (a lower effective cap is used when space is tight).
 - Connects the hash-verified camera-motion global, stream-pool used/budget and
   pressure counters, and `g_TexStreamDist`. At camera speeds of 8 m/s or more,
   it smoothly expands the game's own texture streaming distance up to 55 m only
@@ -50,6 +52,10 @@ BCPack store, mip landing, or destination tracking.
 - `LARP_DSTORAGE_DIRECT_IO=0`: disable direct I/O while keeping other full-mode
   features.
 - `LARP_STREAM_PREFETCH=0`: disable camera-speed texture-distance expansion.
+- `LARP_DSTORAGE_RAW_CACHE=0`: disable raw SSD caching; `=1` enables it when the
+  HDD path is active and the cache directory is confirmed on an SSD.
+- `LARP_DSTORAGE_CACHE_GB`: override the 8 GiB shared decoded/raw cache cap; the
+  5 GiB free-space reserve still applies.
 
 Do not force the HDD path on an SSD for normal play; the C-LOOK serialization is
 designed to reduce seek thrashing on spinning disks. Raw caching is skipped
