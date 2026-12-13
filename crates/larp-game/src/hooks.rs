@@ -621,6 +621,9 @@ pub struct MipCounts {
     pub scales: usize,
     pub mip_bias: usize,
     pub motion: usize,
+    /// g_TexStreamDist: stock world texture streaming distance, widened smoothly
+    /// at high camera speed when the stream pool has green headroom.
+    pub stream_dist: usize,
 }
 
 /// The title's settings manager, through which the layer's settings
@@ -1751,6 +1754,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         scales: 0x712_8834,
         mip_bias: 0x75B_3120,
         motion: 0x98D_7800,
+        // Verified for this exact executable hash; also used by Victory-Hydra.
+        stream_dist: 0x684_2F74,
     }),
     video_planes: Some(VideoPlanes {
         // push rsi, rdi, rbx; sub rsp, 20h.
