@@ -1640,9 +1640,10 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Ok(local_done)
         });
         let read = match (direct, read) {
-            (true, Err(error)) if error.kind() != std::io::ErrorKind::UnexpectedEof => {
-                entry.direct_disabled.store(true, Ordering::Release);
-                tracing::warn!(%error, path = %entry.name, "dstorage: Direct I/O read failed; retrying through buffered I/O");
+            (true, Err(error)) => {
+                if !entry.direct_disabled.swap(true, Ordering::AcqRel) {
+                    tracing::warn!(%error, path = %entry.name, "dstorage: Direct I/O read failed; retrying through buffered I/O");
+                }
                 hdd::read_at(file_id, class, request.offset, out, |buf, at| {
                     let mut local_done = 0;
                     while local_done < buf.len() {
