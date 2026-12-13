@@ -49,6 +49,9 @@ jobs:
       - name: Build VODKA runtime
         run: cargo build --release --locked -p larp
 
+      - name: Test HDD streaming scheduler
+        run: cargo test --locked -p larp-hle hdd::tests -- --nocapture
+
       - name: Build MahmoudElhady launcher
         run: pnpm --dir launcher tauri build --no-bundle
 
