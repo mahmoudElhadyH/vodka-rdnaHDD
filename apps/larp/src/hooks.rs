@@ -1919,11 +1919,17 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
 /// Connects the build-verified stream-motion global to DirectStorage's HDD
 /// scheduler. The title updates its speed field as the camera moves.
 pub fn stream_motion_source(blake3_hex: &str, base: usize) {
-    let Some(motion) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts).map(|m| m.motion) else {
-        tracing::debug!("stream prefetch: no verified motion global for this title build");
+    let Some(mips) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
+        tracing::debug!("stream prefetch: no verified streaming globals for this title build");
         return;
     };
-    larp_hle::modules::dstorage::use_stream_motion(base + motion);
+    larp_hle::modules::dstorage::use_stream_motion(
+        base + mips.motion,
+        base + mips.stream_dist,
+        base + mips.used,
+        base + mips.budget,
+        base + mips.pressure,
+    );
     tracing::info!("stream prefetch: camera speed telemetry connected to DirectStorage HDD scheduler");
 }
 
