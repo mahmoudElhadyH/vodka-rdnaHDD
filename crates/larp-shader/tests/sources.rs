@@ -20,14 +20,19 @@ const DATA_ENTRIES: &str = "// The entries of ";
 /// translator compiles, `#[cfg(test)]` blocks inside it included, stays listed.
 fn test_only(src: &Path, name: &str) -> bool {
     let path = Path::new(name);
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { return false };
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
     let dir = path.parent().unwrap_or(Path::new(""));
     // The parent module: `dir/mod.rs`, or `dir.rs` beside the folder, or
     // `lib.rs` for a file at the top.
     let parents = if dir.as_os_str().is_empty() {
         vec![src.join("lib.rs")]
     } else {
-        vec![src.join(dir).join("mod.rs"), src.join(dir.with_extension("rs"))]
+        vec![
+            src.join(dir).join("mod.rs"),
+            src.join(dir.with_extension("rs")),
+        ]
     };
     let decl = format!("#[cfg(test)]\nmod {stem};");
     parents
@@ -63,7 +68,11 @@ fn sources_holds_every_source_but_the_data_entries_once() {
 
     let sources = larp_shader::sources();
     let listed: HashSet<&str> = sources.iter().copied().collect();
-    assert_eq!(listed.len(), sources.len(), "duplicate entry in `larp_shader::sources`");
+    assert_eq!(
+        listed.len(),
+        sources.len(),
+        "duplicate entry in `larp_shader::sources`"
+    );
 
     let mut missing = Vec::new();
     let mut code = 0usize;
@@ -75,7 +84,12 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             .replace('\\', "/");
         let text = std::fs::read_to_string(&path).unwrap();
         let in_sources = listed.contains(text.as_str());
-        if text.starts_with(DATA_ENTRIES) {
+        if text.starts_with(DATA_ENTRIES)
+            || matches!(
+                name.as_str(),
+                "emit/by_hash/code.rs" | "emit/by_hash/lds_bytes.rs"
+            )
+        {
             assert!(
                 !in_sources,
                 "{name}: data entries are not the translator's sources"
@@ -112,7 +126,12 @@ fn only_modules_declared_for_tests_are_left_out() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     assert!(test_only(&src, "emit/widen_tests.rs"));
     assert!(test_only(&src, "ir/tests.rs"));
-    for name in ["emit/lower.rs", "emit/mod.rs", "lib.rs", "emit/bitcode/opt.rs"] {
+    for name in [
+        "emit/lower.rs",
+        "emit/mod.rs",
+        "lib.rs",
+        "emit/bitcode/opt.rs",
+    ] {
         assert!(!test_only(&src, name), "{name}");
     }
     let sources = larp_shader::sources();
