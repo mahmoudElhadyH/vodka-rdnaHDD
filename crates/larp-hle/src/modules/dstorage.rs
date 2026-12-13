@@ -280,6 +280,8 @@ struct File {
     cache_id: u64,
     /// Original path, used to assign conservative HDD request priority.
     name: Box<str>,
+    /// Physical seek-penalty result, detected once when the file opens.
+    is_hdd: bool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -294,6 +296,7 @@ impl File {
             no_readers: AtomicBool::new(false),
             cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed).max(1),
             name: name.to_lowercase().into_boxed_str(),
+            is_hdd: hdd::file_is_hdd(&file).unwrap_or(false),
             id,
         }
     }
@@ -1479,7 +1482,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let file = owned.as_ref().unwrap_or(&entry.file);
     let mut done = 0;
     let mut waited = 0;
-    let result = if hdd::enabled() {
+    let result = if hdd::enabled(entry.is_hdd) {
         // The DirectStorage file object is reference-held for the whole job;
         // its monotonic cache ID cannot alias a later file after allocator reuse.
         let file_id = entry.cache_id;
