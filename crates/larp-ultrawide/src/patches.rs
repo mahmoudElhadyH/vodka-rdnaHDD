@@ -35,14 +35,24 @@ fn f32b(v: f64) -> [u8; 4] {
     (v as f32).to_le_bytes()
 }
 fn rel(target: usize, next: usize) -> [u8; 4] {
-    (target as i64 - next as i64).to_le_bytes()[..4].try_into().unwrap()
+    (target as i64 - next as i64).to_le_bytes()[..4]
+        .try_into()
+        .unwrap()
 }
 fn hex(s: &str) -> Vec<u8> {
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
 }
 
 fn ui_cave(w: f64, h: f64) -> Vec<u8> {
-    let (a, a2, b, b2) = (f32b(2.0 / 3840.0), f32b(2.0 / w), f32b(-2.0 / 2160.0), f32b(-2.0 / h));
+    let (a, a2, b, b2) = (
+        f32b(2.0 / 3840.0),
+        f32b(2.0 / w),
+        f32b(-2.0 / 2160.0),
+        f32b(-2.0 / h),
+    );
     let mut c = Vec::new();
     // Series S draws its UI (and pause map) into its own UI plane using (2/3840, -2/2160) already mapped to the full
     // plane; swapping to (2/w, -2/h) blew the 3D map terrain up by 3840/w x 2160/h and pushed it off screen.
@@ -79,7 +89,8 @@ fn fov_cave(scale: f64, orig: &[u8]) -> Vec<u8> {
     let c2 = CAVE2;
     let mut c = hex("c5c2593d");
     c.extend(rel(c2 + 21, c2 + 8));
-    let target = (FOV_HOOK as i64 + 8 + i32::from_le_bytes(orig[4..8].try_into().unwrap()) as i64) as usize;
+    let target =
+        (FOV_HOOK as i64 + 8 + i32::from_le_bytes(orig[4..8].try_into().unwrap()) as i64) as usize;
     c.extend(hex("c5f82e3d"));
     c.extend(rel(target, c2 + 16));
     c.push(0xe9);
@@ -103,46 +114,92 @@ const MENU_CAVE: usize = 0x5F40B00;
 // shortcut: the sidebar is recognised by wrapper fields +0x70/+0x74 (stable over three runs); if an update changes
 // them the submenus simply stay unscaled. A dead root is read from freed heap, which the game's pools keep mapped.
 const SIDEBAR_ID: (u32, u32) = (0x10, 0x7b);
-static MENU_STATE: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+static MENU_STATE: [std::sync::atomic::AtomicUsize; 4] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
 
 fn menu_cave(w: u32, h: u32, s: f64, state: usize) -> Vec<u8> {
     let (cw, ch) = ((w as f64 * s).round() as u32, (h as f64 * s).round() as u32);
     let mut c = Vec::new();
     let mut fix: Vec<(usize, &str)> = vec![]; // rel32 slots to patch once the labels are known
-    let mut jcc = |c: &mut Vec<u8>, op: &str, to: &'static str| { c.extend(hex(op)); c.extend([0; 4]); fix.push((c.len() - 4, to)); };
-    c.extend(hex("4c8d15")); c.extend(rel(SETVP_CALLER, MENU_CAVE + 7)); // lea r10, [caller]
-    c.extend(hex("4c391424")); jcc(&mut c, "0f85", "done"); // cmp [rsp], r10
-    c.extend(hex("49ba")); c.extend((state as u64).to_le_bytes()); // mov r10, MENU_STATE
-    c.extend(hex("4c8d1d")); c.extend(rel(GENERIC_INIT_RET, MENU_CAVE + c.len() + 4)); // lea r11, [init ret]
-    c.extend(hex("4c399c24b0000000")); jcc(&mut c, "0f85", "check"); // cmp [rsp+0xb0], r11
+    let mut jcc = |c: &mut Vec<u8>, op: &str, to: &'static str| {
+        c.extend(hex(op));
+        c.extend([0; 4]);
+        fix.push((c.len() - 4, to));
+    };
+    c.extend(hex("4c8d15"));
+    c.extend(rel(SETVP_CALLER, MENU_CAVE + 7)); // lea r10, [caller]
+    c.extend(hex("4c391424"));
+    jcc(&mut c, "0f85", "done"); // cmp [rsp], r10
+    c.extend(hex("49ba"));
+    c.extend((state as u64).to_le_bytes()); // mov r10, MENU_STATE
+    c.extend(hex("4c8d1d"));
+    c.extend(rel(GENERIC_INIT_RET, MENU_CAVE + c.len() + 4)); // lea r11, [init ret]
+    c.extend(hex("4c399c24b0000000"));
+    jcc(&mut c, "0f85", "check"); // cmp [rsp+0xb0], r11
     c.extend(hex("4d8b1a")); // mov r11, [r10]: root wrapper
-    c.extend(hex("4d85db")); jcc(&mut c, "0f84", "root"); // test r11, r11
-    c.extend(hex("41817b70")); c.extend(SIDEBAR_ID.0.to_le_bytes()); jcc(&mut c, "0f85", "root");
-    c.extend(hex("41817b74")); c.extend(SIDEBAR_ID.1.to_le_bytes()); jcc(&mut c, "0f85", "root");
+    c.extend(hex("4d85db"));
+    jcc(&mut c, "0f84", "root"); // test r11, r11
+    c.extend(hex("41817b70"));
+    c.extend(SIDEBAR_ID.0.to_le_bytes());
+    jcc(&mut c, "0f85", "root");
+    c.extend(hex("41817b74"));
+    c.extend(SIDEBAR_ID.1.to_le_bytes());
+    jcc(&mut c, "0f85", "root");
     c.extend(hex("4d8b9bc0000000")); // mov r11, [r11+0xc0]: its movie
-    c.extend(hex("4d3b5a08")); jcc(&mut c, "0f85", "root"); // cmp r11, [r10+8]
-    c.extend(hex("49897210")); c.extend(hex("49894a18")); jcc(&mut c, "e9", "size"); // mark (rsi, rcx)
+    c.extend(hex("4d3b5a08"));
+    jcc(&mut c, "0f85", "root"); // cmp r11, [r10+8]
+    c.extend(hex("49897210"));
+    c.extend(hex("49894a18"));
+    jcc(&mut c, "e9", "size"); // mark (rsi, rcx)
     let l_root = c.len();
-    c.extend(hex("498932")); c.extend(hex("49894a08")); // root = (rsi, rcx)
-    c.extend(hex("49c7421000000000")); jcc(&mut c, "e9", "done"); // mov qword [r10+0x10], 0
+    c.extend(hex("498932"));
+    c.extend(hex("49894a08")); // root = (rsi, rcx)
+    c.extend(hex("49c7421000000000"));
+    jcc(&mut c, "e9", "done"); // mov qword [r10+0x10], 0
     let l_check = c.len();
-    c.extend(hex("49397210")); jcc(&mut c, "0f85", "done"); // cmp [r10+0x10], rsi
-    c.extend(hex("49394a18")); jcc(&mut c, "0f85", "done"); // cmp [r10+0x18], rcx
+    c.extend(hex("49397210"));
+    jcc(&mut c, "0f85", "done"); // cmp [r10+0x10], rsi
+    c.extend(hex("49394a18"));
+    jcc(&mut c, "0f85", "done"); // cmp [r10+0x18], rcx
     let l_size = c.len();
-    c.extend(hex("817a10")); c.extend(w.to_le_bytes()); jcc(&mut c, "0f85", "done");
-    c.extend(hex("817a14")); c.extend(h.to_le_bytes()); jcc(&mut c, "0f85", "done");
-    for (off, v) in [(0x08u8, 0u32), (0x0c, 0), (0x10, cw), (0x14, ch), (0x2c, (s as f32).to_bits()), (0x00, cw), (0x04, ch)] {
-        if off == 0 { c.extend(hex("c702")); } else { c.extend([0xc7, 0x42, off]); }
+    c.extend(hex("817a10"));
+    c.extend(w.to_le_bytes());
+    jcc(&mut c, "0f85", "done");
+    c.extend(hex("817a14"));
+    c.extend(h.to_le_bytes());
+    jcc(&mut c, "0f85", "done");
+    for (off, v) in [
+        (0x08u8, 0u32),
+        (0x0c, 0),
+        (0x10, cw),
+        (0x14, ch),
+        (0x2c, (s as f32).to_bits()),
+        (0x00, cw),
+        (0x04, ch),
+    ] {
+        if off == 0 {
+            c.extend(hex("c702"));
+        } else {
+            c.extend([0xc7, 0x42, off]);
+        }
         c.extend(v.to_le_bytes());
     }
     let l_done = c.len();
     for (at, to) in fix {
-        let t = match to { "done" => l_done, "check" => l_check, "root" => l_root, _ => l_size };
+        let t = match to {
+            "done" => l_done,
+            "check" => l_check,
+            "root" => l_root,
+            _ => l_size,
+        };
         c[at..at + 4].copy_from_slice(&rel(t, at + 4));
     }
     c.extend(hex("56574883ec68e9")); // the replaced entry: push rsi; push rdi; sub rsp, 0x68
     c.extend(rel(SETVP + 6, MENU_CAVE + c.len() + 4));
-    assert!(c.len() <= DEVICE_SLOT - MENU_CAVE, "past the end of the .text page tail");
+    assert!(
+        c.len() <= DEVICE_SLOT - MENU_CAVE,
+        "past the end of the .text page tail"
+    );
     c
 }
 
@@ -161,7 +218,15 @@ fn output_code(rx: u32, ry: u32) -> Vec<u8> {
     c.extend(rel(0xA9438D0, AT + c.len() + 4));
     c.extend(hex("89c189fae8"));
     c.extend(rel(0x2478130, AT + c.len() + 4));
-    c.extend([0x39, 0xfd, 0x74, (LEN - (c.len() + 4)) as u8, 0xb1, 0x01, 0xe8]);
+    c.extend([
+        0x39,
+        0xfd,
+        0x74,
+        (LEN - (c.len() + 4)) as u8,
+        0xb1,
+        0x01,
+        0xe8,
+    ]);
     c.extend(rel(0xd8c3a0, AT + c.len() + 4));
     c.extend([0xeb, (LEN - (c.len() + 2)) as u8]);
     assert!(c.len() <= LEN);
@@ -171,7 +236,9 @@ fn output_code(rx: u32, ry: u32) -> Vec<u8> {
 
 fn output(rx: u32, ry: u32) -> Patch {
     const AT: usize = 0x224352b;
-    let old = hex("8b0d9b0370088b860402000039c1750d8b9608020000e8ea4b2300eb208bbe080200008b2d7c03700889c189fae8d34b230039fd7407b101e8388eb4fe");
+    let old = hex(
+        "8b0d9b0370088b860402000039c1750d8b9608020000e8ea4b2300eb208bbe080200008b2d7c03700889c189fae8d34b230039fd7407b101e8388eb4fe",
+    );
     let c = output_code(rx, ry);
     assert_eq!(c.len(), old.len());
     (AT, old, c)
@@ -197,14 +264,27 @@ fn resolve_output(rx: u32, ry: u32, cur: Vec<u8>) -> Option<Patch> {
 /// UI size, which hud_scale below 1 grows (fine without growing up to 6450x2700; 12900x5400 failed in the heap).
 fn pool_px(o: &Options) -> Option<u64> {
     let (rx, ry) = o.res?;
-    let render = rx as u64 * ry as u64 * if o.disable_upscaling != DisableUpscaling::Off { 9 } else { 4 } / 4;
+    let render = rx as u64
+        * ry as u64
+        * if o.disable_upscaling != DisableUpscaling::Off {
+            9
+        } else {
+            4
+        }
+        / 4;
     let ui = hud_k(o).map_or(0, |k| (rx as f64 * k * ry as f64 * k) as u64);
     (render > 3840 * 2160 || ui > 6450 * 2700).then_some(render.max(ui))
 }
 
 /// Resolution and aspect: preset table, pool assert, UI composite projection, default viewport, in-game screen
 /// rectangle, camera aspect (3D and cutscenes), FOV aspect factor.
-fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, hosted: bool, read: Read) -> Option<Vec<Patch>> {
+fn resolution(
+    (rx, ry): (u32, u32),
+    (uw, uh): (u32, u32),
+    pool_px: Option<u64>,
+    hosted: bool,
+    read: Read,
+) -> Option<Vec<Patch>> {
     let (w, h) = (rx as f64, ry as f64);
     let mut p: Vec<Patch> = Vec::new();
     for i in 0..5usize {
@@ -275,8 +355,14 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
     // Targets are padded (a 3440x1440 one takes 3456x1536): 8 bytes/px ran out at 3440x1440, so 12.
     // VODKA (`hosted`) sizes this block itself (apps/larp hooks' backbuffer_budget).
     if !hosted {
-        let mut pool_s = (((rx as u64 * ry as u64 + uw as u64 * uh as u64) * 12 + 0x200000 + 0xffff) & !0xffff).max(0x5200000) as u32;
-        let mut pool_x = if pool > 0x4000000 { pool.max(0x5200000) } else { 0x4000000 };
+        let mut pool_s =
+            (((rx as u64 * ry as u64 + uw as u64 * uh as u64) * 12 + 0x200000 + 0xffff) & !0xffff)
+                .max(0x5200000) as u32;
+        let mut pool_x = if pool > 0x4000000 {
+            pool.max(0x5200000)
+        } else {
+            0x4000000
+        };
         // A fork may have sized these already (Dar***'s Series X 1440 output: 94 MB): take its `mov eax/ecx` as the
         // expected bytes and never shrink either pool. A grown Series X pool also holds the UI plane's two buffers, as
         // Series S's does (2560x1080 with its 5120x2160 UI: int3 at +0x56a2afd in 94 MB), so size it by the same rule.
@@ -292,7 +378,13 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
         } else {
             hex("b800002005b900000004")
         };
-        let new_pool = [&[0xb8], &pool_s.to_le_bytes()[..], &[0xb9], &pool_x.to_le_bytes()[..]].concat();
+        let new_pool = [
+            &[0xb8],
+            &pool_s.to_le_bytes()[..],
+            &[0xb9],
+            &pool_x.to_le_bytes()[..],
+        ]
+        .concat();
         if new_pool != expected_pool {
             p.push((0x247ad45, expected_pool, new_pool));
         }
@@ -302,37 +394,86 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
     let mut j = vec![0xe9];
     j.extend(rel(CAVE, HOOK + 5));
     p.push((HOOK, hex("4584ff751d"), j));
-    p.push((FALLBACK, [3840f32.to_le_bytes(), 2160f32.to_le_bytes()].concat(), [(w as f32).to_le_bytes(), (h as f32).to_le_bytes()].concat()));
+    p.push((
+        FALLBACK,
+        [3840f32.to_le_bytes(), 2160f32.to_le_bytes()].concat(),
+        [(w as f32).to_le_bytes(), (h as f32).to_le_bytes()].concat(),
+    ));
     let cur_sr = read(SCREEN_RECT, 4)?;
-    let expected_sr = if cur_sr == rel(0x0615C100, SCREEN_RECT_END) { cur_sr } else { rel(0xA9438EC, SCREEN_RECT_END).to_vec() };
-    p.push((SCREEN_RECT, expected_sr, rel(0xA9438CC, SCREEN_RECT_END).to_vec()));
+    let expected_sr = if cur_sr == rel(0x0615C100, SCREEN_RECT_END) {
+        cur_sr
+    } else {
+        rel(0xA9438EC, SCREEN_RECT_END).to_vec()
+    };
+    p.push((
+        SCREEN_RECT,
+        expected_sr,
+        rel(0xA9438CC, SCREEN_RECT_END).to_vec(),
+    ));
     // The pixel size the UI scales by (1/w, 1/h at 0xA9E8890) is also taken from the 4K size when a flag is set.
-    p.push((0x1F77FC8, rel(0xA9438CC, 0x1F77FCC).to_vec(), rel(0xA9438EC, 0x1F77FCC).to_vec()));
+    p.push((
+        0x1F77FC8,
+        rel(0xA9438CC, 0x1F77FCC).to_vec(),
+        rel(0xA9438EC, 0x1F77FCC).to_vec(),
+    ));
     // Past 16:9 this writes a narrowed centered window (0x7659A3C/44) for the UI; always skip it (jbe -> jmp).
     p.push((0x32BE289, hex("762c"), hex("eb2c")));
-    p.push((0x1F77FD7, rel(0xA9438D0, 0x1F77FDB).to_vec(), rel(0xA9438F0, 0x1F77FDB).to_vec()));
+    p.push((
+        0x1F77FD7,
+        rel(0xA9438D0, 0x1F77FDB).to_vec(),
+        rel(0xA9438F0, 0x1F77FDB).to_vec(),
+    ));
     // Series S only (flag +0xa9438f4): the UI plane's target, sized from the 4K slot. The UI draws into it 1:1 at the
     // UI size (output * K), so it gets that size; the output size here drew the HUD K times larger, minimap cut off.
     let mov = |op: &str, v: u32| [hex(op), v.to_le_bytes().to_vec(), vec![0x90]].concat();
-    p.push((0x5EB2614, [hex("448b0d"), rel(0xA9438F0, 0x5EB261B).to_vec()].concat(), mov("41b9", uh)));
-    p.push((0x5EB261B, [hex("448b05"), rel(0xA9438EC, 0x5EB2622).to_vec()].concat(), mov("41b8", uw)));
-    let tbl: Vec<f32> = read(ASPECT_TABLE, 32)?.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    p.push((
+        0x5EB2614,
+        [hex("448b0d"), rel(0xA9438F0, 0x5EB261B).to_vec()].concat(),
+        mov("41b9", uh),
+    ));
+    p.push((
+        0x5EB261B,
+        [hex("448b05"), rel(0xA9438EC, 0x5EB2622).to_vec()].concat(),
+        mov("41b8", uw),
+    ));
+    let tbl: Vec<f32> = read(ASPECT_TABLE, 32)?
+        .chunks(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     let aspect = (w / h) as f32;
     let mut tbl2 = tbl.clone();
     if !tbl.iter().any(|t| (t - aspect).abs() < 0.005) {
-        p.push((ASPECT_TABLE + 0x14, 1.25f32.to_le_bytes().to_vec(), aspect.to_le_bytes().to_vec()));
+        p.push((
+            ASPECT_TABLE + 0x14,
+            1.25f32.to_le_bytes().to_vec(),
+            aspect.to_le_bytes().to_vec(),
+        ));
         tbl2[5] = aspect;
     }
-    let i = (0..8).min_by(|&a, &b| (tbl2[a] - aspect).abs().total_cmp(&(tbl2[b] - aspect).abs())).unwrap();
+    let i = (0..8)
+        .min_by(|&a, &b| {
+            (tbl2[a] - aspect)
+                .abs()
+                .total_cmp(&(tbl2[b] - aspect).abs())
+        })
+        .unwrap();
     let entry = ASPECT_TABLE + 4 * i;
     let mut stub = hex("c5fa1005");
     stub.extend(rel(entry, STUB + 8));
     stub.push(0xc3);
     p.push((STUB, vec![0xcc; 9], stub));
     for c in CAMERA_ASPECT_CALLS {
-        p.push((c + 1, rel(BASE_ASPECT_GETTER, c + 5).to_vec(), rel(STUB, c + 5).to_vec()));
+        p.push((
+            c + 1,
+            rel(BASE_ASPECT_GETTER, c + 5).to_vec(),
+            rel(STUB, c + 5).to_vec(),
+        ));
     }
-    p.push((FOV_ASPECT_DISP, rel(0x615A1C0, FOV_ASPECT_DISP + 4).to_vec(), rel(entry, FOV_ASPECT_DISP + 4).to_vec()));
+    p.push((
+        FOV_ASPECT_DISP,
+        rel(0x615A1C0, FOV_ASPECT_DISP + 4).to_vec(),
+        rel(entry, FOV_ASPECT_DISP + 4).to_vec(),
+    ));
     Some(p)
 }
 
@@ -345,16 +486,31 @@ const FIT_CAVE: usize = 0x5F40A00; // zero-filled .text tail, before MENU_CAVE
 const DESIGN_GETTER: usize = 0x7bcd50;
 
 fn fit_cave() -> Vec<u8> {
-    let mut a = Asm { at: FIT_CAVE, c: vec![], labels: vec![], fix: vec![] };
-    a.b("488b83e8000000").b("4885c0").j("0f84", "out") // mov rax, [rbx+0xe8]; test rax, rax
-        .b("83781c01").j("0f85", "out") // cmp dword [rax+0x1c], 1: stretch
-        .b("80b95501000000").j("0f84", "out") // cmp byte [rcx+0x155], 0: has its own design size
-        .b("48b8").d(3840f32.to_bits()).d(2160f32.to_bits()) // mov rax, (3840.0, 2160.0)
-        .b("48398198000000").j("0f85", "out") // cmp [rcx+0x98], rax
-        .b("837f0400").j("0f84", "out") // cmp dword [rdi+4], 0
+    let mut a = Asm {
+        at: FIT_CAVE,
+        c: vec![],
+        labels: vec![],
+        fix: vec![],
+    };
+    a.b("488b83e8000000")
+        .b("4885c0")
+        .j("0f84", "out") // mov rax, [rbx+0xe8]; test rax, rax
+        .b("83781c01")
+        .j("0f85", "out") // cmp dword [rax+0x1c], 1: stretch
+        .b("80b95501000000")
+        .j("0f84", "out") // cmp byte [rcx+0x155], 0: has its own design size
+        .b("48b8")
+        .d(3840f32.to_bits())
+        .d(2160f32.to_bits()) // mov rax, (3840.0, 2160.0)
+        .b("48398198000000")
+        .j("0f85", "out") // cmp [rcx+0x98], rax
+        .b("837f0400")
+        .j("0f84", "out") // cmp dword [rdi+4], 0
         .b("c5fa10819c000000c5fa5907c5fa5e4704") // xmm0 = design.h * view.w / view.h
         .b("c5fa5f8198000000c5fa118198000000") // design.w = max(xmm0, design.w)
-        .l("out").b("e9").to(DESIGN_GETTER);
+        .l("out")
+        .b("e9")
+        .to(DESIGN_GETTER);
     a.resolve();
     assert!(a.c.len() <= SHOWALL_CAVE - FIT_CAVE);
     a.c
@@ -374,30 +530,67 @@ const SCALE_MODE_READ: usize = 0x13CC16F;
 const SHOWALL_CAVE: usize = FIT_CAVE + 0x6E; // right after FIT_CAVE's code (0x6e bytes), up to MENU_CAVE
 
 fn showall_cave() -> (Vec<u8>, usize) {
-    let mut a = Asm { at: SHOWALL_CAVE, c: vec![], labels: vec![], fix: vec![] };
-    a.b("83b9f000000003").j("0f85", "out") // cmp dword [rcx+0xf0], 3 (NoBorder); jne out
-        .b("8b81bc000000").b("6bc010").b("99").b("41b809000000").b("41f7f8") // eax = height * 16 / 9: the stage's width
-        .b("448b89b8000000").b("4439c8").j("0f8d", "out") // r9d = width; cmp eax, r9d; jge out (not wider than 16:9)
-        .b("4129c1").b("41d1f9").b("440389b0000000") // r9d = left + (width - eax) / 2
-        .b("448989c0000000").b("448b91b4000000").b("448991c4000000") // scissor left; scissor top = top
-        .b("8981c8000000").b("448b91bc000000").b("448991cc000000") // scissor width = eax; scissor height = height
+    let mut a = Asm {
+        at: SHOWALL_CAVE,
+        c: vec![],
+        labels: vec![],
+        fix: vec![],
+    };
+    a.b("83b9f000000003")
+        .j("0f85", "out") // cmp dword [rcx+0xf0], 3 (NoBorder); jne out
+        .b("8b81bc000000")
+        .b("6bc010")
+        .b("99")
+        .b("41b809000000")
+        .b("41f7f8") // eax = height * 16 / 9: the stage's width
+        .b("448b89b8000000")
+        .b("4439c8")
+        .j("0f8d", "out") // r9d = width; cmp eax, r9d; jge out (not wider than 16:9)
+        .b("4129c1")
+        .b("41d1f9")
+        .b("440389b0000000") // r9d = left + (width - eax) / 2
+        .b("448989c0000000")
+        .b("448b91b4000000")
+        .b("448991c4000000") // scissor left; scissor top = top
+        .b("8981c8000000")
+        .b("448b91bc000000")
+        .b("448991cc000000") // scissor width = eax; scissor height = height
         .b("8389d000000004") // or dword [rcx+0xd0], 4: use the scissor rect
-        .l("out").b(VIEW_ENTRY).b("e9").to(VIEW_UPDATE + VIEW_ENTRY.len() / 2);
+        .l("out")
+        .b(VIEW_ENTRY)
+        .b("e9")
+        .to(VIEW_UPDATE + VIEW_ENTRY.len() / 2);
     let mode_at = a.c.len();
     a.b("8b86f0000000") // mov eax, [rsi+0xf0]: the movie's scale mode
-        .b("83f803").b("7505").b("b801000000") // cmp eax, 3 (NoBorder); jne +5; mov eax, 1 (ShowAll)
-        .b("e9").to(SCALE_MODE_READ + 6);
+        .b("83f803")
+        .b("7505")
+        .b("b801000000") // cmp eax, 3 (NoBorder); jne +5; mov eax, 1 (ShowAll)
+        .b("e9")
+        .to(SCALE_MODE_READ + 6);
     a.resolve();
     (a.c, mode_at)
 }
 
 fn loading_art() -> Vec<Patch> {
     let (cave, mode_at) = showall_cave();
-    let jmp = |from: usize, to: usize, len: usize| { let mut j = vec![0xe9]; j.extend(rel(to, from + 5)); j.resize(len, 0x90); j };
+    let jmp = |from: usize, to: usize, len: usize| {
+        let mut j = vec![0xe9];
+        j.extend(rel(to, from + 5));
+        j.resize(len, 0x90);
+        j
+    };
     vec![
         (SHOWALL_CAVE, vec![0; cave.len()], cave),
-        (VIEW_UPDATE, hex(VIEW_ENTRY), jmp(VIEW_UPDATE, SHOWALL_CAVE, VIEW_ENTRY.len() / 2)),
-        (SCALE_MODE_READ, hex("8b86f0000000"), jmp(SCALE_MODE_READ, SHOWALL_CAVE + mode_at, 6)),
+        (
+            VIEW_UPDATE,
+            hex(VIEW_ENTRY),
+            jmp(VIEW_UPDATE, SHOWALL_CAVE, VIEW_ENTRY.len() / 2),
+        ),
+        (
+            SCALE_MODE_READ,
+            hex("8b86f0000000"),
+            jmp(SCALE_MODE_READ, SHOWALL_CAVE + mode_at, 6),
+        ),
     ]
 }
 
@@ -408,9 +601,18 @@ const DEVICE_SLOT: usize = 0x5F40FF0; // zero-filled .text tail, after MENU_CAVE
 
 fn lighting(o: &Options, native: bool, hook: u64) -> Vec<Patch> {
     let Some((rx, _)) = o.res else { return vec![] };
-    if (if native { rx } else { rx * 2 / 3 }) <= 4096 { return vec![] }
+    if (if native { rx } else { rx * 2 / 3 }) <= 4096 {
+        return vec![];
+    }
     let jmp = |to: usize| [hex("ff25"), rel(to, DEVICE_THUNK + 6).to_vec()].concat();
-    vec![(DEVICE_SLOT, vec![0; 8], hook.to_le_bytes().to_vec()), (DEVICE_THUNK, jmp(tiles::CREATE_DEVICE_IAT), jmp(DEVICE_SLOT))]
+    vec![
+        (DEVICE_SLOT, vec![0; 8], hook.to_le_bytes().to_vec()),
+        (
+            DEVICE_THUNK,
+            jmp(tiles::CREATE_DEVICE_IAT),
+            jmp(DEVICE_SLOT),
+        ),
+    ]
 }
 
 /// Patches that only exist in memory: the menu cave lives in the zero-filled tail of the last .text page,
@@ -438,7 +640,11 @@ fn memory_only(o: &Options, hud_at: Option<usize>, pages_at: Option<usize>) -> V
         c.extend(pages.to_le_bytes()); // mov esi, pages
         c.extend(hex("4889f148c1e110e8")); // mov rcx, rsi ; shl rcx, 16 ; call
         c.extend(rel(0x5eb2780, AT + c.len() + 4));
-        p.push((AT, hex("b890120000be602c0000480f45f089f1c1e110e8bc9e1604"), c));
+        p.push((
+            AT,
+            hex("b890120000be602c0000480f45f089f1c1e110e8bc9e1604"),
+            c,
+        ));
         for d in [0x2473fa4, 0x247407c, 0x24740ef, 0x5eb2790] {
             p.push((d, rel(0x75eaee0, d + 4).to_vec(), rel(at, d + 4).to_vec()));
         }
@@ -485,7 +691,74 @@ pub const HUD_MEM: usize = 0x2000;
 /// Bytes for the moved page array of the page pool (its qword per 64 KB page; 0x20000 pages = 8 GB).
 pub const PAGES_MEM: usize = 0x100000;
 // Every instruction that loads UI_SIZE (+0 or +4) through a rip-relative operand, with its bytes.
-const HUD_SITES: [(usize, &str); 66] = [(0x323910E, "4c8d350fe80906"), (0x323911C, "4c8d2505e80906"), (0x5B6D756, "488d15cba17603"), (0x5B6D7BF, "488d0d5ea17603"),(0x1204CA, "c5fa2a0552741b09"), (0x1204E1, "c5f22a0d3f741b09"), (0x20B464, "c5f96e05bcc40c09"), (0x20B46C, "c4e3792205aec40c0901"), (0x73C7C0, "c5fa2a055cb1b908"), (0x73C7C8, "c5f22a0d58b1b908"), (0x961776, "8b05ac619708"), (0x96177C, "448b0da1619708"), (0xCAB820, "8b05fec06208"), (0xCAB828, "8b05fac06208"), (0x156B7A7, "c5fa2a0575c1d607"), (0x156B7D7, "c5f22a0d49c1d607"), (0x17C0BFA, "3b05246db107"), (0x17C0C08, "3b051a6db107"), (0x1833FE3, "c5f22a0d3d39aa07"), (0x1833FED, "c5fa2a052f39aa07"), (0x1A4B883, "c5f96e0599c08807"), (0x1A4B88F, "c4e37922058fc0880701"), (0x1EDB02D, "8b0df5c83f07"), (0x1EDB046, "8b05d8c83f07"), (0x1EDC2B4, "448b0d6db63f07"), (0x1EDC2BB, "448b0562b63f07"), (0x1FB4E38, "8b35e62a3207"), (0x1FB4E3E, "8b2de42a3207"), (0x23402DD, "c5f96e053f76f906"), (0x23402F3, "c4e37922352b76f90601"), (0x25D3945, "8b05dd3fd006"), (0x25D394B, "448b0dd23fd006"), (0x25EFAD0, "8b054e7ece06"), (0x25EFAE0, "8b05427ece06"), (0x2627EEF, "8b052ffaca06"), (0x2627EF5, "8b0d2dfaca06"), (0x27F6BC7, "8b35570dae06"), (0x27F6BCD, "8b3d550dae06"), (0x28C0794, "c5f22a058871a106"), (0x28C07B1, "c5f22a0d6f71a106"), (0x28EDCBB, "c5f96e05619c9e06"), (0x28EDD00, "c4e37922051e9c9e0601"), (0x28FDE4A, "8b1dd89a9d06"), (0x28FDE50, "8b2dce9a9d06"), (0x32BCF46, "c5fa2a05d6a90106"), (0x32BCF56, "c5f22a0dcaa90106"), (0x32BE26D, "c5f22a05af960106"), (0x32BE275, "c5f22a0dab960106"), (0x3A00051, "c5f96e05cb788d05"), (0x3A00086, "c4e379220598788d0501"), (0x3C2DD60, "c5fa2a05bc9b6a05"), (0x3C2DD68, "c5f22a0db89b6a05"), (0x4F21F00, "8b05225a3b04"), (0x4F21F10, "8b050e5a3b04"), (0x5B67ADC, "448b0d45fe7603"), (0x5B67AE3, "448b053afe7603"), (0x5B67BBA, "448b0d67fd7603"), (0x5B67BC1, "448b055cfd7603"), (0x5B6D9CA, "c5fa2a35529f7603"), (0x5B6D9D2, "c5fa2a3d4e9f7603"), (0x5BC2A2C, "8b1df24e7103"), (0x5BC2A32, "8b2df04e7103"), (0x5BFA640, "8b05ded26d03"), (0x5BFA648, "448b05d9d26d03"), (0x5EFBD20, "8b05febb3d03"), (0x5EFBD28, "8b05fabb3d03")];
+const HUD_SITES: [(usize, &str); 66] = [
+    (0x323910E, "4c8d350fe80906"),
+    (0x323911C, "4c8d2505e80906"),
+    (0x5B6D756, "488d15cba17603"),
+    (0x5B6D7BF, "488d0d5ea17603"),
+    (0x1204CA, "c5fa2a0552741b09"),
+    (0x1204E1, "c5f22a0d3f741b09"),
+    (0x20B464, "c5f96e05bcc40c09"),
+    (0x20B46C, "c4e3792205aec40c0901"),
+    (0x73C7C0, "c5fa2a055cb1b908"),
+    (0x73C7C8, "c5f22a0d58b1b908"),
+    (0x961776, "8b05ac619708"),
+    (0x96177C, "448b0da1619708"),
+    (0xCAB820, "8b05fec06208"),
+    (0xCAB828, "8b05fac06208"),
+    (0x156B7A7, "c5fa2a0575c1d607"),
+    (0x156B7D7, "c5f22a0d49c1d607"),
+    (0x17C0BFA, "3b05246db107"),
+    (0x17C0C08, "3b051a6db107"),
+    (0x1833FE3, "c5f22a0d3d39aa07"),
+    (0x1833FED, "c5fa2a052f39aa07"),
+    (0x1A4B883, "c5f96e0599c08807"),
+    (0x1A4B88F, "c4e37922058fc0880701"),
+    (0x1EDB02D, "8b0df5c83f07"),
+    (0x1EDB046, "8b05d8c83f07"),
+    (0x1EDC2B4, "448b0d6db63f07"),
+    (0x1EDC2BB, "448b0562b63f07"),
+    (0x1FB4E38, "8b35e62a3207"),
+    (0x1FB4E3E, "8b2de42a3207"),
+    (0x23402DD, "c5f96e053f76f906"),
+    (0x23402F3, "c4e37922352b76f90601"),
+    (0x25D3945, "8b05dd3fd006"),
+    (0x25D394B, "448b0dd23fd006"),
+    (0x25EFAD0, "8b054e7ece06"),
+    (0x25EFAE0, "8b05427ece06"),
+    (0x2627EEF, "8b052ffaca06"),
+    (0x2627EF5, "8b0d2dfaca06"),
+    (0x27F6BC7, "8b35570dae06"),
+    (0x27F6BCD, "8b3d550dae06"),
+    (0x28C0794, "c5f22a058871a106"),
+    (0x28C07B1, "c5f22a0d6f71a106"),
+    (0x28EDCBB, "c5f96e05619c9e06"),
+    (0x28EDD00, "c4e37922051e9c9e0601"),
+    (0x28FDE4A, "8b1dd89a9d06"),
+    (0x28FDE50, "8b2dce9a9d06"),
+    (0x32BCF46, "c5fa2a05d6a90106"),
+    (0x32BCF56, "c5f22a0dcaa90106"),
+    (0x32BE26D, "c5f22a05af960106"),
+    (0x32BE275, "c5f22a0dab960106"),
+    (0x3A00051, "c5f96e05cb788d05"),
+    (0x3A00086, "c4e379220598788d0501"),
+    (0x3C2DD60, "c5fa2a05bc9b6a05"),
+    (0x3C2DD68, "c5f22a0db89b6a05"),
+    (0x4F21F00, "8b05225a3b04"),
+    (0x4F21F10, "8b050e5a3b04"),
+    (0x5B67ADC, "448b0d45fe7603"),
+    (0x5B67AE3, "448b053afe7603"),
+    (0x5B67BBA, "448b0d67fd7603"),
+    (0x5B67BC1, "448b055cfd7603"),
+    (0x5B6D9CA, "c5fa2a35529f7603"),
+    (0x5B6D9D2, "c5fa2a3d4e9f7603"),
+    (0x5BC2A2C, "8b1df24e7103"),
+    (0x5BC2A32, "8b2df04e7103"),
+    (0x5BFA640, "8b05ded26d03"),
+    (0x5BFA648, "448b05d9d26d03"),
+    (0x5EFBD20, "8b05febb3d03"),
+    (0x5EFBD28, "8b05fabb3d03"),
+];
 
 /// The menus and HUD are designed for 3840x2160: the factor that lays them out for a screen at least that big in both
 /// directions. Below 16:9 the width decides (by height alone, 4:3 got 2880 wide and menu columns overlapped).
@@ -503,34 +776,86 @@ fn hud_k(o: &Options) -> Option<f64> {
 }
 
 /// Tiny assembler: bytes at RVA `at`, rel32 to RVAs or to labels resolved by `done`.
-struct Asm { at: usize, c: Vec<u8>, labels: Vec<(&'static str, usize)>, fix: Vec<(usize, &'static str)> }
+struct Asm {
+    at: usize,
+    c: Vec<u8>,
+    labels: Vec<(&'static str, usize)>,
+    fix: Vec<(usize, &'static str)>,
+}
 impl Asm {
-    fn b(&mut self, h: &str) -> &mut Self { self.c.extend(hex(h)); self }
-    fn d(&mut self, v: u32) -> &mut Self { self.c.extend(v.to_le_bytes()); self }
-    fn to(&mut self, rva: usize) -> &mut Self { let n = self.at + self.c.len() + 4; self.c.extend(rel(rva, n)); self }
-    fn j(&mut self, op: &str, l: &'static str) -> &mut Self { self.b(op); self.fix.push((self.c.len(), l)); self.c.extend([0; 4]); self }
-    fn l(&mut self, l: &'static str) -> &mut Self { self.labels.push((l, self.c.len())); self }
+    fn b(&mut self, h: &str) -> &mut Self {
+        self.c.extend(hex(h));
+        self
+    }
+    fn d(&mut self, v: u32) -> &mut Self {
+        self.c.extend(v.to_le_bytes());
+        self
+    }
+    fn to(&mut self, rva: usize) -> &mut Self {
+        let n = self.at + self.c.len() + 4;
+        self.c.extend(rel(rva, n));
+        self
+    }
+    fn j(&mut self, op: &str, l: &'static str) -> &mut Self {
+        self.b(op);
+        self.fix.push((self.c.len(), l));
+        self.c.extend([0; 4]);
+        self
+    }
+    fn l(&mut self, l: &'static str) -> &mut Self {
+        self.labels.push((l, self.c.len()));
+        self
+    }
     /// disp32 to `rva` for an instruction that has one imm8 after the displacement
-    fn to_imm(&mut self, rva: usize) -> &mut Self { let n = self.at + self.c.len() + 5; self.c.extend(rel(rva, n)); self }
+    fn to_imm(&mut self, rva: usize) -> &mut Self {
+        let n = self.at + self.c.len() + 5;
+        self.c.extend(rel(rva, n));
+        self
+    }
     /// cmp byte [rip+rva], 0
-    fn cmp0(&mut self, rva: usize) -> &mut Self { self.cmp_b(rva, 0) }
+    fn cmp0(&mut self, rva: usize) -> &mut Self {
+        self.cmp_b(rva, 0)
+    }
     /// cmp byte [rip+rva], imm8
-    fn cmp_b(&mut self, rva: usize, imm: u8) -> &mut Self { self.b("803d"); let n = self.at + self.c.len() + 5; self.c.extend(rel(rva, n)); self.c.push(imm); self }
-    fn rva(&self, l: &str) -> usize { self.at + self.labels.iter().find(|x| x.0 == l).unwrap().1 }
+    fn cmp_b(&mut self, rva: usize, imm: u8) -> &mut Self {
+        self.b("803d");
+        let n = self.at + self.c.len() + 5;
+        self.c.extend(rel(rva, n));
+        self.c.push(imm);
+        self
+    }
+    fn rva(&self, l: &str) -> usize {
+        self.at + self.labels.iter().find(|x| x.0 == l).unwrap().1
+    }
     fn resolve(&mut self) {
         for (p, l) in std::mem::take(&mut self.fix) {
-            let t = self.labels.iter().find(|x| x.0 == l).unwrap_or_else(|| panic!("label {l}")).1;
+            let t = self
+                .labels
+                .iter()
+                .find(|x| x.0 == l)
+                .unwrap_or_else(|| panic!("label {l}"))
+                .1;
             self.c[p..p + 4].copy_from_slice(&rel(t, p + 4));
         }
     }
     /// r10d = [[reg+0xb0]] when that is a plausible pointer; jump to `yes` for the hud/minimap hashes, else `no`.
     fn hud_hash(&mut self, rcx: bool, yes: &'static str, no: &'static str) -> &mut Self {
-        self.b(if rcx { "4c8b91b0000000" } else { "4c8b96b0000000" }) // mov r10, [rcx/rsi+0xb0]
-            .b("4981fa00000100").j("0f82", no) // cmp r10, 0x10000; jb
-            .b("49bbffffffffff7f0000").b("4d39da").j("0f87", no) // cmp r10, 0x7fffffffffff; ja
-            .b("41f6c207").j("0f85", no) // test r10b, 7; jnz
-            .b("458b12"); // mov r10d, [r10]
-        for h in HUD_HASHES { self.b("4181fa").d(h).j("0f84", yes); }
+        self.b(if rcx {
+            "4c8b91b0000000"
+        } else {
+            "4c8b96b0000000"
+        }) // mov r10, [rcx/rsi+0xb0]
+        .b("4981fa00000100")
+        .j("0f82", no) // cmp r10, 0x10000; jb
+        .b("49bbffffffffff7f0000")
+        .b("4d39da")
+        .j("0f87", no) // cmp r10, 0x7fffffffffff; ja
+        .b("41f6c207")
+        .j("0f85", no) // test r10b, 7; jnz
+        .b("458b12"); // mov r10d, [r10]
+        for h in HUD_HASHES {
+            self.b("4181fa").d(h).j("0f84", yes);
+        }
         self.j("e9", no)
     }
 }
@@ -543,11 +868,18 @@ impl Asm {
 fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
     let (tids, gs, off) = (at, at + 0x20, at + 0x28);
     let r = |v: f64| v.round() as u32;
-    let mut a = Asm { at, c: vec![0; 0x20], labels: vec![], fix: vec![] };
+    let mut a = Asm {
+        at,
+        c: vec![0; 0x20],
+        labels: vec![],
+        fix: vec![],
+    };
     a.d(r(w as f64 * k)).d(r(h as f64 * k)).c.resize(0x80, 0);
     // chk: ZF = the current thread is in a hud/minimap update. Keeps every register but the flags.
     a.l("chk").b("50").b("658b042548000000"); // push rax; mov eax, gs:[0x48] (thread id)
-    for i in 0..8 { a.b("3b05").to(tids + 4 * i).j("0f84", "chk_y"); }
+    for i in 0..8 {
+        a.b("3b05").to(tids + 4 * i).j("0f84", "chk_y");
+    }
     a.b("58c3").l("chk_y").b("58c3");
     // HUD_UPDATE entry: hud/minimap wrappers run the original with this thread's id in a free slot.
     let upd = "5657534883ec30";
@@ -556,35 +888,77 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
     // flag the viewport for re-apply (+0xcc |= 0x40).
     let (sw, sh) = (r(w as f64 * k), r(h as f64 * k));
     let pair = |x: u32, y: u32| (x as f32).to_bits() as u64 | ((y as f32).to_bits() as u64) << 32;
-    a.l("upd").b("4c8b91a0000000").b("49bb").c.extend(pair(w, h).to_le_bytes());
-    a.cmp0(SERIES_S_UI).j("0f84", "upd_chk")
-        .cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "upd_hash")
-        .b("49bb").c.extend(pair(3840, 2160).to_le_bytes());
-    a.l("upd_chk").b("4d39da").j("0f85", "upd_hash") // mov r10, [rcx+0xa0]; cmp r10, r11; jne
-        .b("4c8b91c0000000").b("4d85d2").j("0f84", "upd_hash").b("49bb").c.extend((sw as u64 | (sh as u64) << 32).to_le_bytes());
-    a.b("4d399aa8000000").j("0f85", "upd_hash").b("8089cc00000040"); // cmp [movie+0xa8], (sw, sh) ints; jne; or byte [rcx+0xcc], 0x40
-    a.l("upd_hash").hud_hash(true, "upd_hud", "upd_orig")
-        .l("upd_orig").b(upd).b("e9").to(HUD_UPDATE + upd.len() / 2)
-        .l("upd_hud").b("534883ec20").b("65448b0c2548000000") // push rbx; sub rsp, 0x20; mov r9d, gs:[0x48]
-        .b("488d1d").to(tids).b("4531db") // lea rbx, [tids]; xor r11d, r11d
-        .l("upd_s1").b("31c0").b("f0460fb10c9b").j("0f84", "upd_s2") // xor eax, eax; lock cmpxchg [rbx+r11*4], r9d
-        .b("41ffc3").b("4183fb08").j("0f82", "upd_s1").b("31db").j("e9", "upd_s3") // no free slot: rbx = 0
-        .l("upd_s2").b("4a8d1c9b") // lea rbx, [rbx+r11*4]
-        .l("upd_s3").j("e8", "upd_orig").b("4885db").j("0f84", "upd_s4").b("c70300000000") // free the slot
-        .l("upd_s4").b("4883c4205bc3");
+    a.l("upd")
+        .b("4c8b91a0000000")
+        .b("49bb")
+        .c
+        .extend(pair(w, h).to_le_bytes());
+    a.cmp0(SERIES_S_UI)
+        .j("0f84", "upd_chk")
+        .cmp_b(SETTINGS_APPLY, 0x41)
+        .j("0f84", "upd_hash")
+        .b("49bb")
+        .c
+        .extend(pair(3840, 2160).to_le_bytes());
+    a.l("upd_chk")
+        .b("4d39da")
+        .j("0f85", "upd_hash") // mov r10, [rcx+0xa0]; cmp r10, r11; jne
+        .b("4c8b91c0000000")
+        .b("4d85d2")
+        .j("0f84", "upd_hash")
+        .b("49bb")
+        .c
+        .extend((sw as u64 | (sh as u64) << 32).to_le_bytes());
+    a.b("4d399aa8000000")
+        .j("0f85", "upd_hash")
+        .b("8089cc00000040"); // cmp [movie+0xa8], (sw, sh) ints; jne; or byte [rcx+0xcc], 0x40
+    a.l("upd_hash")
+        .hud_hash(true, "upd_hud", "upd_orig")
+        .l("upd_orig")
+        .b(upd)
+        .b("e9")
+        .to(HUD_UPDATE + upd.len() / 2)
+        .l("upd_hud")
+        .b("534883ec20")
+        .b("65448b0c2548000000") // push rbx; sub rsp, 0x20; mov r9d, gs:[0x48]
+        .b("488d1d")
+        .to(tids)
+        .b("4531db") // lea rbx, [tids]; xor r11d, r11d
+        .l("upd_s1")
+        .b("31c0")
+        .b("f0460fb10c9b")
+        .j("0f84", "upd_s2") // xor eax, eax; lock cmpxchg [rbx+r11*4], r9d
+        .b("41ffc3")
+        .b("4183fb08")
+        .j("0f82", "upd_s1")
+        .b("31db")
+        .j("e9", "upd_s3") // no free slot: rbx = 0
+        .l("upd_s2")
+        .b("4a8d1c9b") // lea rbx, [rbx+r11*4]
+        .l("upd_s3")
+        .j("e8", "upd_orig")
+        .b("4885db")
+        .j("0f84", "upd_s4")
+        .b("c70300000000") // free the slot
+        .l("upd_s4")
+        .b("4883c4205bc3");
     let mut p: Vec<Patch> = vec![];
     // Each load: (flags kept) the scaled copy while the switch is 0 (or 2 on a hud/minimap update thread), else the real one.
     for (idx, (site, bytes)) in HUD_SITES.into_iter().enumerate() {
         let ins = hex(bytes);
         let n = ins.len();
         let d = if n == 10 { 5 } else { n - 4 }; // vpinsrd carries an imm8 after the displacement
-        let target = (site + n).wrapping_add_signed(i32::from_le_bytes(ins[d..d + 4].try_into().unwrap()) as isize);
+        let target = (site + n)
+            .wrapping_add_signed(i32::from_le_bytes(ins[d..d + 4].try_into().unwrap()) as isize);
         assert!(target == UI_SIZE || target == UI_SIZE + 4, "{site:#x}");
         let stub = at + a.c.len();
         // per-site labels: the three forward jumps are patched by hand below
         a.b("9c"); // pushfq
         // debug builds only (--features sitex): a set byte at +0x30 + index keeps this read native (notes/tools/sitex.py)
-        let j3 = cfg!(feature = "sitex").then(|| { a.cmp0(at + 0x30 + idx).b("0f85").d(0); a.c.len() });
+        let j3 = cfg!(feature = "sitex").then(|| {
+            a.cmp0(at + 0x30 + idx).b("0f85").d(0);
+            a.c.len()
+        });
         a.cmp0(off).b("0f84").d(0); // cmp byte [off], 0; je scaled
         let j0 = a.c.len();
         a.b("803d").to_imm(off).b("02").b("0f85").d(0); // cmp byte [off], 2; jne native
@@ -594,8 +968,18 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
         let j2 = a.c.len();
         for (i, src) in [gs + target - UI_SIZE, target].into_iter().enumerate() {
             let here = a.c.len();
-            let set = |a: &mut Asm, j: usize| a.c[j - 4..j].copy_from_slice(&((here - j) as u32).to_le_bytes());
-            if i == 0 { set(&mut a, j0); } else { set(&mut a, j1); set(&mut a, j2); if let Some(j3) = j3 { set(&mut a, j3); } }
+            let set = |a: &mut Asm, j: usize| {
+                a.c[j - 4..j].copy_from_slice(&((here - j) as u32).to_le_bytes())
+            };
+            if i == 0 {
+                set(&mut a, j0);
+            } else {
+                set(&mut a, j1);
+                set(&mut a, j2);
+                if let Some(j3) = j3 {
+                    set(&mut a, j3);
+                }
+            }
             a.b("9d"); // popfq
             let s = a.c.len();
             a.c.extend(&ins);
@@ -661,7 +1045,7 @@ const MAP_CAM_SIZE: [(usize, &str, &str); 5] = [
     (0x2A7D664, "c5fb1081449a0100", "c5fb108100ac0100"), // unproject 0x2a7d660: units * size
     (0x2A7D822, "c5f25e89449a0100", "c5f25e8900ac0100"), // pick 0x2a7d690, 2D branch: x / w
     (0x2A7D82E, "c5ea5e91489a0100", "c5ea5e9104ac0100"), // ... y / h
-    (0x22C76D2, "488b80449a0100", "488b8000ac0100"),     // visible area 0x22c76a0: unprojects (0, 0) and (w, h)
+    (0x22C76D2, "488b80449a0100", "488b8000ac0100"), // visible area 0x22c76a0: unprojects (0, 0) and (w, h)
 ];
 
 fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32, u32)) {
@@ -679,38 +1063,95 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
         (MAP_OVERLAYS, 6, "ovl_s", "ovl_set", "ovl_done"),
     ] {
         hook(a, site);
-        a.b(site.1).b("9c5051").b(if x == 0 { "c4e1f97ec0" } else { "c4e1f97ef0" }) // pushfq; push rax; push rcx; vmovq rax, xmm
-            .b("48b9").c.extend(pair(sw, sh).to_le_bytes());
-        a.b("4839c8").j("0f85", done) // cmp rax, rcx; jne done
-            .cmp0(SERIES_S_UI).j("0f85", sx)
-            .b("48b8").c.extend(pair(w, h).to_le_bytes());
-        a.j("e9", set).l(sx).cmp_b(SETTINGS_APPLY, 0x41).j("0f84", done)
-            .b("48b8").c.extend(pair(3840, 2160).to_le_bytes());
-        a.l(set).b(if x == 0 { "c4e3f922c000" } else { "c4e3c922f000" }).l(done).b("59589d").b("e9").to(site.0 + site.1.len() / 2);
+        a.b(site.1)
+            .b("9c5051")
+            .b(if x == 0 { "c4e1f97ec0" } else { "c4e1f97ef0" }) // pushfq; push rax; push rcx; vmovq rax, xmm
+            .b("48b9")
+            .c
+            .extend(pair(sw, sh).to_le_bytes());
+        a.b("4839c8")
+            .j("0f85", done) // cmp rax, rcx; jne done
+            .cmp0(SERIES_S_UI)
+            .j("0f85", sx)
+            .b("48b8")
+            .c
+            .extend(pair(w, h).to_le_bytes());
+        a.j("e9", set)
+            .l(sx)
+            .cmp_b(SETTINGS_APPLY, 0x41)
+            .j("0f84", done)
+            .b("48b8")
+            .c
+            .extend(pair(3840, 2160).to_le_bytes());
+        a.l(set)
+            .b(if x == 0 {
+                "c4e3f922c000"
+            } else {
+                "c4e3c922f000"
+            })
+            .l(done)
+            .b("59589d")
+            .b("e9")
+            .to(site.0 + site.1.len() / 2);
     }
     // Store: UI px -> 16:9-stage px (3840x2160, shown at scale s and offset o). Map renderer and readers: stage px -> camera px.
     hook(a, CURSOR_X);
-    a.b("c5fa100b").j("c5f25c0d", "map_ox").j("c5f2590d", "map_is").b("488db740010000").b("e9").to(CURSOR_X.0 + 11);
+    a.b("c5fa100b")
+        .j("c5f25c0d", "map_ox")
+        .j("c5f2590d", "map_is")
+        .b("488db740010000")
+        .b("e9")
+        .to(CURSOR_X.0 + 11);
     hook(a, CURSOR_Y);
-    a.b("c5fa104b04").j("c5f25c0d", "map_oy").j("c5f2590d", "map_is").b("e9").to(CURSOR_Y.0 + 5);
+    a.b("c5fa104b04")
+        .j("c5f25c0d", "map_oy")
+        .j("c5f2590d", "map_is")
+        .b("e9")
+        .to(CURSOR_Y.0 + 5);
     hook(a, CURSOR_DRAW);
     // Camera px = stage px + offset, times (w/sw, h/sh) on Series X; on Series S keep UI px unless CNF forced 3840x2160.
-    a.b("c5fb1006").j("c5f85905", "map_s").j("c5f85805", "map_o").b("9c").cmp0(SERIES_S_UI).j("0f85", "draw_s")
-        .j("c5f85905", "map_f").j("e9", "draw_done")
-        .l("draw_s").cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "draw_done").j("c5f85905", "map_fs")
-        .l("draw_done").b("9d").b("488d542440c5f82902").b("e9").to(CURSOR_DRAW.0 + 13);
+    a.b("c5fb1006")
+        .j("c5f85905", "map_s")
+        .j("c5f85805", "map_o")
+        .b("9c")
+        .cmp0(SERIES_S_UI)
+        .j("0f85", "draw_s")
+        .j("c5f85905", "map_f")
+        .j("e9", "draw_done")
+        .l("draw_s")
+        .cmp_b(SETTINGS_APPLY, 0x41)
+        .j("0f84", "draw_done")
+        .j("c5f85905", "map_fs")
+        .l("draw_done")
+        .b("9d")
+        .b("488d542440c5f82902")
+        .b("e9")
+        .to(CURSOR_DRAW.0 + 13);
     const READ_S: [(&str, &str); 5] = [
-        ("rd_s0", "rd_d0"), ("rd_s1", "rd_d1"), ("rd_s2", "rd_d2"), ("rd_s3", "rd_d3"), ("rd_s4", "rd_d4"),
+        ("rd_s0", "rd_d0"),
+        ("rd_s1", "rd_d1"),
+        ("rd_s2", "rd_d2"),
+        ("rd_s3", "rd_d3"),
+        ("rd_s4", "rd_d4"),
     ];
     for (i, (site, bytes, x, cam)) in CURSOR_READS.into_iter().enumerate() {
         hook(a, (site, bytes));
-        a.b(bytes).j(if x == 0 { "c5f85905" } else { "c5c85935" }, "map_s").j(if x == 0 { "c5f85805" } else { "c5c85835" }, "map_o");
+        a.b(bytes)
+            .j(if x == 0 { "c5f85905" } else { "c5c85935" }, "map_s")
+            .j(if x == 0 { "c5f85805" } else { "c5c85835" }, "map_o");
         if cam {
             let mul = if x == 0 { "c5f85905" } else { "c5c85935" };
-            a.b("9c").cmp0(SERIES_S_UI).j("0f85", READ_S[i].0)
-                .j(mul, "map_f").j("e9", READ_S[i].1)
-                .l(READ_S[i].0).cmp_b(SETTINGS_APPLY, 0x41).j("0f84", READ_S[i].1).j(mul, "map_fs")
-                .l(READ_S[i].1).b("9d");
+            a.b("9c")
+                .cmp0(SERIES_S_UI)
+                .j("0f85", READ_S[i].0)
+                .j(mul, "map_f")
+                .j("e9", READ_S[i].1)
+                .l(READ_S[i].0)
+                .cmp_b(SETTINGS_APPLY, 0x41)
+                .j("0f84", READ_S[i].1)
+                .j(mul, "map_fs")
+                .l(READ_S[i].1)
+                .b("9d");
         }
         a.b("e9").to(site + 8);
     }
@@ -718,36 +1159,74 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     // later resize: when MAP_WINDOW (rcx = map) leaves the map with the scaled UI size, its two overlay wrappers
     // (map+0x198f0 +0x38 / +0x90) still at that size get the target map size and their viewport re-applied (+0xcc |= 0x40).
     hook(a, MAP_WINDOW);
-    a.b("53").b("4889cb").b("4883ec20").j("e8", "mw_orig") // push rbx; mov rbx, rcx; sub rsp, 0x20; call original
-        .b("4c8b93349a0100").b("49bb").c.extend(pair(sw, sh).to_le_bytes()); // mov r10, [rbx+0x19a34]; mov r11, (sw, sh)
-    a.b("4d39da").j("0f85", "mw_done") // cmp r10, r11; jne done
-        .b("48ba").c.extend(pair(w, h).to_le_bytes());
-    a.cmp0(SERIES_S_UI).j("0f84", "mw_set")
-        .cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "mw_done")
-        .b("48ba").c.extend(pair(3840, 2160).to_le_bytes());
+    a.b("53")
+        .b("4889cb")
+        .b("4883ec20")
+        .j("e8", "mw_orig") // push rbx; mov rbx, rcx; sub rsp, 0x20; call original
+        .b("4c8b93349a0100")
+        .b("49bb")
+        .c
+        .extend(pair(sw, sh).to_le_bytes()); // mov r10, [rbx+0x19a34]; mov r11, (sw, sh)
+    a.b("4d39da")
+        .j("0f85", "mw_done") // cmp r10, r11; jne done
+        .b("48ba")
+        .c
+        .extend(pair(w, h).to_le_bytes());
+    a.cmp0(SERIES_S_UI)
+        .j("0f84", "mw_set")
+        .cmp_b(SETTINGS_APPLY, 0x41)
+        .j("0f84", "mw_done")
+        .b("48ba")
+        .c
+        .extend(pair(3840, 2160).to_le_bytes());
     a.l("mw_set");
     for (off, next) in [("28990100", "mw_n1"), ("80990100", "mw_done")] {
-        a.b("488b8b").b(off).b("4885c9").j("0f84", next) // mov rcx, [rbx+0x198f0+0x38 / 0x90]; test rcx, rcx; jz
-            .b("4c3999a0000000").j("0f85", next) // cmp [rcx+0xa0], r11; jne
-            .b("488991a0000000").b("488991a8000000").b("8089cc00000040"); // mov [rcx+0xa0], rdx; mov [rcx+0xa8], rdx; or byte [rcx+0xcc], 0x40
-        if next == "mw_n1" { a.l("mw_n1"); }
+        a.b("488b8b")
+            .b(off)
+            .b("4885c9")
+            .j("0f84", next) // mov rcx, [rbx+0x198f0+0x38 / 0x90]; test rcx, rcx; jz
+            .b("4c3999a0000000")
+            .j("0f85", next) // cmp [rcx+0xa0], r11; jne
+            .b("488991a0000000")
+            .b("488991a8000000")
+            .b("8089cc00000040"); // mov [rcx+0xa0], rdx; mov [rcx+0xa8], rdx; or byte [rcx+0xcc], 0x40
+        if next == "mw_n1" {
+            a.l("mw_n1");
+        }
     }
-    a.l("mw_done").b("4883c4205bc3") // add rsp, 0x20; pop rbx; ret
-        .l("mw_orig").b(MAP_WINDOW.1).b("e9").to(MAP_WINDOW.0 + MAP_WINDOW.1.len() / 2);
-    p.extend(MAP_CAM_SIZE.iter().map(|&(at, old, new)| (at, hex(old), hex(new))));
-    let (ox, oy) = (((sw as f64 - sh as f64 * 16.0 / 9.0) / 2.0).max(0.0), ((sh as f64 - sw as f64 * 9.0 / 16.0) / 2.0).max(0.0));
+    a.l("mw_done")
+        .b("4883c4205bc3") // add rsp, 0x20; pop rbx; ret
+        .l("mw_orig")
+        .b(MAP_WINDOW.1)
+        .b("e9")
+        .to(MAP_WINDOW.0 + MAP_WINDOW.1.len() / 2);
+    p.extend(
+        MAP_CAM_SIZE
+            .iter()
+            .map(|&(at, old, new)| (at, hex(old), hex(new))),
+    );
+    let (ox, oy) = (
+        ((sw as f64 - sh as f64 * 16.0 / 9.0) / 2.0).max(0.0),
+        ((sh as f64 - sw as f64 * 9.0 / 16.0) / 2.0).max(0.0),
+    );
     a.c.resize((a.c.len() + 15) & !15, 0xcc);
     a.l("map_o").l("map_ox").c.extend(f32b(ox));
     a.l("map_oy").c.extend(f32b(oy));
     a.c.extend([0; 8]);
     a.l("map_f");
-    for v in [w as f64 / sw as f64, h as f64 / sh as f64, 1.0, 1.0] { a.c.extend(f32b(v)); }
+    for v in [w as f64 / sw as f64, h as f64 / sh as f64, 1.0, 1.0] {
+        a.c.extend(f32b(v));
+    }
     a.l("map_fs");
-    for v in [3840.0 / sw as f64, 2160.0 / sh as f64, 1.0, 1.0] { a.c.extend(f32b(v)); }
+    for v in [3840.0 / sw as f64, 2160.0 / sh as f64, 1.0, 1.0] {
+        a.c.extend(f32b(v));
+    }
     // Below 16:9 (or a UI under 2160 high) the stage is shown smaller than 3840x2160: the cursor ring sat at s x its spot.
     let s = (sw as f64).min(sh as f64 * 16.0 / 9.0) / 3840.0;
     a.l("map_s");
-    for v in [s, s, 1.0, 1.0] { a.c.extend(f32b(v)); }
+    for v in [s, s, 1.0, 1.0] {
+        a.c.extend(f32b(v));
+    }
     a.l("map_is").c.extend(f32b(1.0 / s));
 }
 
@@ -769,7 +1248,10 @@ fn fov(scale: f64, read: Read) -> Option<Vec<Patch>> {
     j.extend(rel(CAVE2, FOV_HOOK + 5));
     j.extend([0x90; 3]);
     let cave = fov_cave(scale, &orig);
-    Some(vec![(CAVE2, vec![0xcc; cave.len()], cave), (FOV_HOOK, orig, j)])
+    Some(vec![
+        (CAVE2, vec![0xcc; cave.len()], cave),
+        (FOV_HOOK, orig, j),
+    ])
 }
 
 /// The title's own upscaler renders at 2/3 of the output size (+0x28f1e70 `mov dword [rcx+90h], 2/3`); 1.0 renders
@@ -778,7 +1260,11 @@ fn full_render_scale(read: Read) -> Option<Vec<Patch>> {
     const AT: usize = 0x28f1e78;
     let (prefix, one) = (hex("c78190000000"), hex("c781900000000000803f"));
     let cur = read(AT, 10)?;
-    if cur == one { Some(vec![]) } else { (cur[..6] == prefix[..]).then(|| vec![(AT, cur, one)]) }
+    if cur == one {
+        Some(vec![])
+    } else {
+        (cur[..6] == prefix[..]).then(|| vec![(AT, cur, one)])
+    }
 }
 
 /// The edits the options ask for. Err: not yet (`read` cannot read there yet, or expected bytes differ), with the
@@ -791,7 +1277,8 @@ enum Upscaler {
 
 fn fsr_renderer_patched(read: Read) -> bool {
     read(0x007e_9421, 8) == Some(hex("b807000000909090"))
-        || read(0x028e_f69a, 14).is_some_and(|c| c[0] == 0xb8 && c[5..14] == hex("41898690000000eb0a"))
+        || read(0x028e_f69a, 14)
+            .is_some_and(|c| c[0] == 0xb8 && c[5..14] == hex("41898690000000eb0a"))
 }
 
 /// Detect which upscaler (FSR, XeSS placeholder) is present/enabled in the mapped image.
@@ -826,14 +1313,21 @@ fn disable_fsr_4k(read: Read, restore_cmov: bool) -> Vec<Patch> {
             p.push((0x007e_9426, hex("909090"), hex("0f45c1")));
         }
     }
-    if let Some(cur) = read(0x028e_f69a, 14) && cur[0] == 0xb8 && cur[5..14] == hex("41898690000000eb0a") {
+    if let Some(cur) = read(0x028e_f69a, 14)
+        && cur[0] == 0xb8
+        && cur[5..14] == hex("41898690000000eb0a")
+    {
         p.push((0x028e_f69a, cur, hex("0fb6c04189869000000084c0750a")));
         let stock_native = hex("c5fa100528786d03eb08");
-        if let Some(cur2) = read(0x028e_f6a8, 10) && cur2 != stock_native {
+        if let Some(cur2) = read(0x028e_f6a8, 10)
+            && cur2 != stock_native
+        {
             p.push((0x028e_f6a8, cur2, stock_native));
         }
         let stock_scaled = hex("c5fa1005a2e28603");
-        if let Some(cur3) = read(0x028e_f6b2, 8) && cur3 != stock_scaled {
+        if let Some(cur3) = read(0x028e_f6b2, 8)
+            && cur3 != stock_scaled
+        {
             p.push((0x028e_f6b2, cur3, stock_scaled));
         }
     }
@@ -843,7 +1337,12 @@ fn disable_fsr_4k(read: Read, restore_cmov: bool) -> Vec<Patch> {
 /// The UI size (the output times hud_k), or None without a resolution.
 pub fn ui_size(o: &Options) -> Option<(u32, u32)> {
     let res = o.res?;
-    Some(hud_k(o).map_or(res, |k| ((res.0 as f64 * k).round() as u32, (res.1 as f64 * k).round() as u32)))
+    Some(hud_k(o).map_or(res, |k| {
+        (
+            (res.0 as f64 * k).round() as u32,
+            (res.1 as f64 * k).round() as u32,
+        )
+    }))
 }
 
 pub fn patch_list(o: &Options, read: Read) -> Result<Vec<Patch>, Vec<usize>> {
@@ -862,7 +1361,10 @@ pub fn patch_list(o: &Options, read: Read) -> Result<Vec<Patch>, Vec<usize>> {
                 Upscaler::Fsr => {
                     p.extend(scale_patches.clone());
                     if o.disable_upscaling == DisableUpscaling::Full {
-                        p.extend(disable_fsr_4k(read, o.res.is_none() || o.res == Some((1920, 1080))));
+                        p.extend(disable_fsr_4k(
+                            read,
+                            o.res.is_none() || o.res == Some((1920, 1080)),
+                        ));
                     }
                 }
                 Upscaler::Xess => {} // placeholder
@@ -875,12 +1377,22 @@ pub fn patch_list(o: &Options, read: Read) -> Result<Vec<Patch>, Vec<usize>> {
 
 /// Offsets of the patches whose expected bytes are not there.
 fn differing(p: &[Patch], read: Read) -> Vec<usize> {
-    p.iter().filter(|(at, old, _)| read(*at, old.len()).as_ref() != Some(old)).map(|x| x.0).collect()
+    p.iter()
+        .filter(|(at, old, _)| read(*at, old.len()).as_ref() != Some(old))
+        .map(|x| x.0)
+        .collect()
 }
 
 fn offsets(v: &[usize]) -> String {
-    let mut s = v.iter().take(8).map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(", ");
-    if v.len() > 8 { s += &format!(" and {} more", v.len() - 8) }
+    let mut s = v
+        .iter()
+        .take(8)
+        .map(|a| format!("{a:#x}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if v.len() > 8 {
+        s += &format!(" and {} more", v.len() - 8)
+    }
     s
 }
 
@@ -903,15 +1415,23 @@ fn is_game_image(id: (u32, u32), read: Read) -> bool {
     if BUILDS.iter().any(|b| (b.0, b.1) == id) {
         return true;
     }
-    let Some(pe) = read(0x3c, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { return false };
-    let Some(fh) = read(pe + 4, 20) else { return false };
+    let Some(pe) = read(0x3c, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else {
+        return false;
+    };
+    let Some(fh) = read(pe + 4, 20) else {
+        return false;
+    };
     let nsec = u16::from_le_bytes(fh[2..4].try_into().unwrap()) as usize;
     let opt_sz = u16::from_le_bytes(fh[16..18].try_into().unwrap()) as usize;
     let sec_off = pe + 24 + opt_sz;
-    if (0..nsec.min(64)).any(|i| read(sec_off + i * 40, 8).is_some_and(|n| n.starts_with(b".xbld\0"))) {
+    if (0..nsec.min(64))
+        .any(|i| read(sec_off + i * 40, 8).is_some_and(|n| n.starts_with(b".xbld\0")))
+    {
         return true;
     }
-    let Some(exp_dir) = read(pe + 24 + 112, 4) else { return false };
+    let Some(exp_dir) = read(pe + 24 + 112, 4) else {
+        return false;
+    };
     let exp_rva = u32::from_le_bytes(exp_dir.try_into().unwrap()) as usize;
     if exp_rva != 0
         && let Some(name_rva_b) = read(exp_rva + 12, 4)
@@ -928,7 +1448,9 @@ fn is_game_image(id: (u32, u32), read: Read) -> bool {
 
 /// The version in the game folder's MicrosoftGame.Config (VICTORY_GAME_DIR, else victory.toml's game_dir).
 fn config_version() -> Option<String> {
-    let dir = std::env::var_os("VICTORY_GAME_DIR").map(PathBuf::from).or_else(|| Some(game_exe()?.parent()?.to_path_buf()))?;
+    let dir = std::env::var_os("VICTORY_GAME_DIR")
+        .map(PathBuf::from)
+        .or_else(|| Some(game_exe()?.parent()?.to_path_buf()))?;
     identity_version(&std::fs::read_to_string(dir.join("MicrosoftGame.Config")).ok()?)
 }
 
@@ -945,11 +1467,20 @@ fn version_ok(o: &Options, id: (u32, u32)) -> bool {
         return true;
     }
     let supported = BUILDS.iter().map(|b| b.2).collect::<Vec<_>>().join(", ");
-    let v = format!("{} (build {:08x}-{:x})", config_version().as_deref().unwrap_or("unknown"), id.0, id.1);
+    let v = format!(
+        "{} (build {:08x}-{:x})",
+        config_version().as_deref().unwrap_or("unknown"),
+        id.0,
+        id.1
+    );
     if o.ignore_gamever {
-        eprintln!("uw: game version {v} is not supported (supported: {supported}); ignore_gamever = true, patching anyway");
+        eprintln!(
+            "uw: game version {v} is not supported (supported: {supported}); ignore_gamever = true, patching anyway"
+        );
     } else {
-        eprintln!("uw: invalid game version {v}, supported versions are {supported}; no ultrawide patches (ignore_gamever = true patches anyway)");
+        eprintln!(
+            "uw: invalid game version {v}, supported versions are {supported}; no ultrawide patches (ignore_gamever = true patches anyway)"
+        );
     }
     o.ignore_gamever
 }
@@ -961,11 +1492,17 @@ pub fn wanted(o: &Options) -> bool {
 
 /// game_dir from victory.toml (VICTORY_CONFIG, the working directory, or next to this dll).
 fn game_exe() -> Option<PathBuf> {
-    let cands = [std::env::var_os("VICTORY_CONFIG").map(PathBuf::from), Some(PathBuf::from("victory.toml")), Some(dll_dir().join("victory.toml"))];
+    let cands = [
+        std::env::var_os("VICTORY_CONFIG").map(PathBuf::from),
+        Some(PathBuf::from("victory.toml")),
+        Some(dll_dir().join("victory.toml")),
+    ];
     for c in cands.into_iter().flatten() {
         if let Ok(t) = std::fs::read_to_string(&c) {
             for l in t.lines() {
-                if let Some((k, v)) = l.split_once('=') && k.trim() == "game_dir" {
+                if let Some((k, v)) = l.split_once('=')
+                    && k.trim() == "game_dir"
+                {
                     let v = v.trim().trim_matches(|c| c == '\'' || c == '"');
                     return Some(PathBuf::from(v).join("game_scarlett_master.exe"));
                 }
@@ -981,27 +1518,65 @@ fn game_exe() -> Option<PathBuf> {
 pub fn restore_exe() {
     let Some(exe) = game_exe() else { return };
     let bak = exe.with_extension("exe.bak-uw");
-    let Ok(orig) = std::fs::read(&bak) else { return };
+    let Ok(orig) = std::fs::read(&bak) else {
+        return;
+    };
     // Nothing to do when the exe is already the original (or the copy doesn't look like an exe).
-    if orig.len() < 0x100000 || !orig.starts_with(b"MZ") || std::fs::read(&exe).is_ok_and(|e| e == orig) { return }
+    if orig.len() < 0x100000
+        || !orig.starts_with(b"MZ")
+        || std::fs::read(&exe).is_ok_and(|e| e == orig)
+    {
+        return;
+    }
     match std::fs::rename(&bak, &exe) {
-        Ok(()) => eprintln!("uw: restored the original {} from its .bak-uw", exe.display()),
-        Err(e) => eprintln!("uw: cannot restore {} from its .bak-uw ({e}); restore it by hand", exe.display()),
+        Ok(()) => eprintln!(
+            "uw: restored the original {} from its .bak-uw",
+            exe.display()
+        ),
+        Err(e) => eprintln!(
+            "uw: cannot restore {} from its .bak-uw ({e}); restore it by hand",
+            exe.display()
+        ),
     }
 }
 
 // ---- patch the mapped image in memory as soon as VIctory has mapped it ----
-#[repr(C)] struct Mbi { base: usize, alloc: usize, ap: u32, _p1: u32, size: usize, state: u32, protect: u32, ty: u32, _p2: u32 }
+#[repr(C)]
+struct Mbi {
+    base: usize,
+    alloc: usize,
+    ap: u32,
+    _p1: u32,
+    size: usize,
+    state: u32,
+    protect: u32,
+    ty: u32,
+    _p2: u32,
+}
 unsafe extern "system" {
     fn VirtualQuery(a: *const c_void, i: *mut Mbi, n: usize) -> usize;
-    fn ReadProcessMemory(p: *mut c_void, a: *const c_void, b: *mut c_void, n: usize, read: *mut usize) -> i32;
+    fn ReadProcessMemory(
+        p: *mut c_void,
+        a: *const c_void,
+        b: *mut c_void,
+        n: usize,
+        read: *mut usize,
+    ) -> i32;
 }
 /// Copies n bytes, or None if any page is unreadable. Unlike a plain read it cannot fault: the host
 /// (Dar***) maps and reprotects memory on other threads, so a page checked readable can be gone a moment later.
 fn peek(addr: usize, n: usize) -> Option<Vec<u8>> {
     let mut v = vec![0u8; n];
     let mut got = 0usize;
-    let ok = unsafe { ReadProcessMemory(-1isize as *mut c_void, addr as *const c_void, v.as_mut_ptr().cast(), n, &mut got) };
+    let ok = unsafe {
+        ReadProcessMemory(
+            -1isize as *mut c_void,
+            addr as *const c_void,
+            v.as_mut_ptr().cast(),
+            n,
+            &mut got,
+        )
+    };
     (ok != 0 && got == n).then_some(v)
 }
 
@@ -1078,13 +1653,33 @@ pub fn memory_patcher(o: Options) {
             return;
         }
         let mut addr = 0x10000usize;
-        let mut m = Mbi { base: 0, alloc: 0, ap: 0, _p1: 0, size: 0, state: 0, protect: 0, ty: 0, _p2: 0 };
-        while addr < 0x7fff_ffff_0000 && unsafe { VirtualQuery(addr as *const c_void, &mut m, size_of::<Mbi>()) } != 0 {
+        let mut m = Mbi {
+            base: 0,
+            alloc: 0,
+            ap: 0,
+            _p1: 0,
+            size: 0,
+            state: 0,
+            protect: 0,
+            ty: 0,
+            _p2: 0,
+        };
+        while addr < 0x7fff_ffff_0000
+            && unsafe { VirtualQuery(addr as *const c_void, &mut m, size_of::<Mbi>()) } != 0
+        {
             // peek(), not a raw read: a plain read here crashed (0xc0000005) on Dar***.
-            if m.state == 0x1000 && m.base == m.alloc && m.base != own && m.size >= 0x1000 && peek(m.base, 2).is_some_and(|b| b == b"MZ") {
+            if m.state == 0x1000
+                && m.base == m.alloc
+                && m.base != own
+                && m.size >= 0x1000
+                && peek(m.base, 2).is_some_and(|b| b == b"MZ")
+            {
                 let base = m.base;
                 let read = |rva: usize, n: usize| -> Option<Vec<u8>> { peek(base + rva, n) };
-                let Some(id) = image_id(&read).filter(|id| id.1 >= GAME_MIN_SIZE) else { addr = m.base + m.size.max(0x1000); continue };
+                let Some(id) = image_id(&read).filter(|id| id.1 >= GAME_MIN_SIZE) else {
+                    addr = m.base + m.size.max(0x1000);
+                    continue;
+                };
                 let ok = match seen.iter().find(|s| s.0 == base && s.1 == id) {
                     Some(&(_, _, ok)) => ok,
                     None => {
@@ -1093,33 +1688,60 @@ pub fn memory_patcher(o: Options) {
                         ok
                     }
                 };
-                if !ok { addr = m.base + m.size.max(0x1000); continue }
-                if !hud_tried && hud_k(&o).is_some() && read(SETVP, 6) == Some(hex("56574883ec68")) {
+                if !ok {
+                    addr = m.base + m.size.max(0x1000);
+                    continue;
+                }
+                if !hud_tried && hud_k(&o).is_some() && read(SETVP, 6) == Some(hex("56574883ec68"))
+                {
                     hud_tried = true;
                     hud_mem = alloc_near(base, &read, HUD_MEM).map(|m| (base, m));
-                    if hud_mem.is_none() { eprintln!("uw: no memory near the game for the HUD scale"); }
+                    if hud_mem.is_none() {
+                        eprintln!("uw: no memory near the game for the HUD scale");
+                    }
                 }
                 let hud_at = hud_mem.filter(|h| h.0 == base).map(|h| h.1 - base);
                 // VODKA (`hosted`) grows the page pool itself.
-                if !pages_tried && !o.hosted && pool_px(&o).is_some() && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
+                if !pages_tried
+                    && !o.hosted
+                    && pool_px(&o).is_some()
+                    && read(0x1d488b1, 5) == Some(hex("be602c0000"))
+                {
                     pages_tried = true;
                     pages_mem = alloc_near(base, &read, PAGES_MEM).map(|m| (base, m));
-                    if pages_mem.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
+                    if pages_mem.is_none() {
+                        eprintln!("uw: no memory near the game for the page pool");
+                    }
                 }
                 let pages_at = pages_mem.filter(|h| h.0 == base).map(|h| h.1 - base);
                 // native: disable_upscaling, or the game's render scale is 1.0 already (a fork's VICTORY_RENDER_SCALE=1)
-                let native = o.disable_upscaling != DisableUpscaling::Off || full_render_scale(&read).is_some_and(|p| p.is_empty());
+                let native = o.disable_upscaling != DisableUpscaling::Off
+                    || full_render_scale(&read).is_some_and(|p| p.is_empty());
                 let mut extra = memory_only(&o, hud_at, pages_at);
-                extra.extend(lighting(&o, native, tiles::create_device as *const () as u64));
+                extra.extend(lighting(
+                    &o,
+                    native,
+                    tiles::create_device as *const () as u64,
+                ));
                 let extra_bad = differing(&extra, &read);
                 let list = patch_list(&o, &read).map(|mut l| {
                     if extra_bad.is_empty() { l.extend(extra) } else { eprintln!("uw: game code differs at {}; HUD scale, menu and page pool patches left out", offsets(&extra_bad)) }
                     l
                 });
-                if let Err(b) = &list && !b.is_empty() { bad = b.clone() }
+                if let Err(b) = &list
+                    && !b.is_empty()
+                {
+                    bad = b.clone()
+                }
                 if let Ok(list) = list {
-                    if o.disable_upscaling == DisableUpscaling::Full && list.iter().any(|(at, _, _)| *at == 0x007e_9421 || *at == 0x028e_f69a) {
-                        eprintln!("uw: disable_upscaling = full: disabled active FSR_4K/upscaler patch in memory");
+                    if o.disable_upscaling == DisableUpscaling::Full
+                        && list
+                            .iter()
+                            .any(|(at, _, _)| *at == 0x007e_9421 || *at == 0x028e_f69a)
+                    {
+                        eprintln!(
+                            "uw: disable_upscaling = full: disabled active FSR_4K/upscaler patch in memory"
+                        );
                     }
                     // VODKA: nothing between begin and finish but the writes (a host settling waits for finish).
                     if !GATE.begin() {
@@ -1131,12 +1753,19 @@ pub fn memory_patcher(o: Options) {
                         let mut old = 0u32;
                         unsafe {
                             VirtualProtect((base + at) as *mut c_void, new.len(), 0x40, &mut old);
-                            std::ptr::copy_nonoverlapping(new.as_ptr(), (base + at) as *mut u8, new.len());
+                            std::ptr::copy_nonoverlapping(
+                                new.as_ptr(),
+                                (base + at) as *mut u8,
+                                new.len(),
+                            );
                             VirtualProtect((base + at) as *mut c_void, new.len(), old, &mut old);
                         }
                     }
                     GATE.finish();
-                    eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
+                    eprintln!(
+                        "uw: patched the game in memory at {base:#x} ({} patches)",
+                        list.len()
+                    );
                     return;
                 }
             }
@@ -1147,10 +1776,12 @@ pub fn memory_patcher(o: Options) {
     if bad.is_empty() {
         eprintln!("uw: game image not found in memory; no ultrawide patches");
     } else {
-        eprintln!("uw: game code differs at {}; no ultrawide patches", offsets(&bad));
+        eprintln!(
+            "uw: game code differs at {}; no ultrawide patches",
+            offsets(&bad)
+        );
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1191,23 +1822,60 @@ mod tests {
         img[0x88..0x8c].copy_from_slice(&0x6AF783D4u32.to_le_bytes());
         img[0xd0..0xd4].copy_from_slice(&0xB06D000u32.to_le_bytes());
         let read = |rva: usize, n: usize| img.get(rva..rva + n).map(|b| b.to_vec());
-        assert_eq!(super::image_id(&read), Some((super::BUILDS[0].0, super::BUILDS[0].1)));
+        assert_eq!(
+            super::image_id(&read),
+            Some((super::BUILDS[0].0, super::BUILDS[0].1))
+        );
         let cfg = r#"<Game><Identity Name="x" Publisher="CN=y" Version="1.0.2.1" /><ExecutableList Version="9"/>"#;
         assert_eq!(super::identity_version(cfg).as_deref(), Some("1.0.2.1"));
-        assert_eq!(super::offsets(&(1..=10).collect::<Vec<_>>()), "0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8 and 2 more");
+        assert_eq!(
+            super::offsets(&(1..=10).collect::<Vec<_>>()),
+            "0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8 and 2 more"
+        );
     }
 
     #[test]
     fn pools_grow_only_past_what_was_verified() {
-        let o = |res, hud_scale, disable| crate::options::Options { res: Some(res), hud_scale, disable_upscaling: if disable { crate::options::DisableUpscaling::Full } else { crate::options::DisableUpscaling::Off }, ..Default::default() };
-        assert_eq!(super::pool_px(&o((3440, 1440), None, false)), None, "default 4K-proportion UI");
-        assert_eq!(super::pool_px(&o((3440, 1440), Some(0.8), false)), None, "6450x2700 UI ran on the stock pools");
-        assert!(super::pool_px(&o((3840, 1080), Some(0.8), false)).is_some(), "9600x2700 UI on 32:9");
-        assert!(super::pool_px(&o((3440, 1440), None, true)).is_some(), "native render");
+        let o = |res, hud_scale, disable| crate::options::Options {
+            res: Some(res),
+            hud_scale,
+            disable_upscaling: if disable {
+                crate::options::DisableUpscaling::Full
+            } else {
+                crate::options::DisableUpscaling::Off
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            super::pool_px(&o((3440, 1440), None, false)),
+            None,
+            "default 4K-proportion UI"
+        );
+        assert_eq!(
+            super::pool_px(&o((3440, 1440), Some(0.8), false)),
+            None,
+            "6450x2700 UI ran on the stock pools"
+        );
+        assert!(
+            super::pool_px(&o((3840, 1080), Some(0.8), false)).is_some(),
+            "9600x2700 UI on 32:9"
+        );
+        assert!(
+            super::pool_px(&o((3440, 1440), None, true)).is_some(),
+            "native render"
+        );
         assert!(super::pool_px(&o((7680, 4320), None, false)).is_some());
-        assert_eq!(super::hud_k(&o((7680, 1080), Some(0.8), false)), Some(16384.0 / 7680.0), "UI target capped at 16384 wide");
+        assert_eq!(
+            super::hud_k(&o((7680, 1080), Some(0.8), false)),
+            Some(16384.0 / 7680.0),
+            "UI target capped at 16384 wide"
+        );
         assert_eq!(super::hud_k(&o((3440, 1440), None, false)), Some(1.5));
-        assert_eq!(super::hud_k(&o((1440, 1080), None, false)), Some(3840.0 / 1440.0), "4:3: 3840 wide, not 2160 high");
+        assert_eq!(
+            super::hud_k(&o((1440, 1080), None, false)),
+            Some(3840.0 / 1440.0),
+            "4:3: 3840 wide, not 2160 high"
+        );
     }
 
     #[test]
@@ -1215,30 +1883,74 @@ mod tests {
         let at = |b: &'static str| move |_: usize, _: usize| Some(super::hex(b));
         let p = super::full_render_scale(&at("c78190000000abaa2a3f")).unwrap();
         assert_eq!(p[0].2[6..], 1.0f32.to_le_bytes());
-        assert!(super::full_render_scale(&at("c781900000000000803f")).unwrap().is_empty(), "a fork already did it");
-        assert!(super::full_render_scale(&at("90909090909090909090")).is_none(), "another image");
+        assert!(
+            super::full_render_scale(&at("c781900000000000803f"))
+                .unwrap()
+                .is_empty(),
+            "a fork already did it"
+        );
+        assert!(
+            super::full_render_scale(&at("90909090909090909090")).is_none(),
+            "another image"
+        );
     }
 
     #[test]
     fn menu_cave_dump() {
         let c = super::menu_cave(3440, 1440, 1.5, 0x1122334455667788);
         std::fs::write(std::env::temp_dir().join("menu_cave.bin"), &c).unwrap();
-        assert_eq!(&c[c.len() - 11..c.len() - 5], &super::hex("56574883ec68")[..]);
+        assert_eq!(
+            &c[c.len() - 11..c.len() - 5],
+            &super::hex("56574883ec68")[..]
+        );
     }
 
     #[test]
     fn menu_cave_scale_follows_the_hud_factor() {
         let has = |c: &[u8], k: f32| c.windows(4).any(|w| w == k.to_le_bytes());
-        let (a, b) = (super::menu_cave(3440, 1440, 1.5, 1), super::menu_cave(3440, 1440, 1.25, 1));
+        let (a, b) = (
+            super::menu_cave(3440, 1440, 1.5, 1),
+            super::menu_cave(3440, 1440, 1.25, 1),
+        );
         assert!(has(&a, 1.5) && !has(&a, 1.25) && has(&b, 1.25) && !has(&b, 1.5));
     }
 
     #[test]
     fn lighting_is_only_hooked_past_4096_render_px() {
-        let n = |w, native| super::lighting(&crate::options::Options { res: Some((w, 1440)), ..Default::default() }, native, 1).len();
-        assert_eq!((n(4096, true), n(4097, true), n(5120, false), n(6144, false), n(7680, false)), (0, 2, 0, 0, 2));
-        let p = super::lighting(&crate::options::Options { res: Some((5120, 1440)), ..Default::default() }, true, 1);
-        assert_eq!(p[1].1, super::hex("ff25923e8500"), "the thunk as the game has it");
+        let n = |w, native| {
+            super::lighting(
+                &crate::options::Options {
+                    res: Some((w, 1440)),
+                    ..Default::default()
+                },
+                native,
+                1,
+            )
+            .len()
+        };
+        assert_eq!(
+            (
+                n(4096, true),
+                n(4097, true),
+                n(5120, false),
+                n(6144, false),
+                n(7680, false)
+            ),
+            (0, 2, 0, 0, 2)
+        );
+        let p = super::lighting(
+            &crate::options::Options {
+                res: Some((5120, 1440)),
+                ..Default::default()
+            },
+            true,
+            1,
+        );
+        assert_eq!(
+            p[1].1,
+            super::hex("ff25923e8500"),
+            "the thunk as the game has it"
+        );
     }
 
     #[test]
@@ -1247,10 +1959,18 @@ mod tests {
         std::fs::write(std::env::temp_dir().join("fit_cave.bin"), &c).unwrap();
         // ends in jmp to the getter the replaced call went to, and the replaced bytes are the game's
         let end = super::FIT_CAVE + c.len();
-        assert_eq!(i32::from_le_bytes(c[c.len() - 4..].try_into().unwrap()) as i64, super::DESIGN_GETTER as i64 - end as i64);
-        let o = crate::options::Options { res: Some((3440, 1440)), ..Default::default() };
+        assert_eq!(
+            i32::from_le_bytes(c[c.len() - 4..].try_into().unwrap()) as i64,
+            super::DESIGN_GETTER as i64 - end as i64
+        );
+        let o = crate::options::Options {
+            res: Some((3440, 1440)),
+            ..Default::default()
+        };
         let p = super::memory_only(&o, None, None);
-        assert!(p.iter().any(|(at, old, new)| *at == super::FIT_HOOK && *old == super::hex("e8497d51ff") && new[0] == 0xe8));
+        assert!(p.iter().any(|(at, old, new)| *at == super::FIT_HOOK
+            && *old == super::hex("e8497d51ff")
+            && new[0] == 0xe8));
     }
 
     #[test]
@@ -1259,8 +1979,15 @@ mod tests {
         std::fs::write(std::env::temp_dir().join("showall_cave.bin"), &c).unwrap();
         assert!(super::SHOWALL_CAVE + c.len() <= super::MENU_CAVE);
         assert!(super::FIT_CAVE + super::fit_cave().len() <= super::SHOWALL_CAVE);
-        let o = |fill| crate::options::Options { res: Some((3440, 1440)), loading_fill: fill, ..Default::default() };
-        let hooked = |p: Vec<super::Patch>| p.iter().any(|x| x.0 == super::SCALE_MODE_READ && x.1 == super::hex("8b86f0000000"));
+        let o = |fill| crate::options::Options {
+            res: Some((3440, 1440)),
+            loading_fill: fill,
+            ..Default::default()
+        };
+        let hooked = |p: Vec<super::Patch>| {
+            p.iter()
+                .any(|x| x.0 == super::SCALE_MODE_READ && x.1 == super::hex("8b86f0000000"))
+        };
         assert!(hooked(super::memory_only(&o(false), None, None)));
         assert!(!hooked(super::memory_only(&o(true), None, None)));
     }
@@ -1270,10 +1997,20 @@ mod tests {
         let at = 0xB100000;
         let (c, p) = super::hud_stubs(3440, 1440, 1.5, at);
         std::fs::write(std::env::temp_dir().join("hud_stubs.bin"), &c).unwrap();
-        assert_eq!(p.len(), 78 + super::MAP_CAM_SIZE.len() + super::HUD_DEPTH.len());
+        assert_eq!(
+            p.len(),
+            78 + super::MAP_CAM_SIZE.len() + super::HUD_DEPTH.len()
+        );
         assert_eq!(&c[0x20..0x28], &[0x28, 0x14, 0, 0, 0x70, 0x08, 0, 0]); // 5160 x 2160
-        let cam = |a: &usize| super::MAP_CAM_SIZE.iter().any(|m| m.0 == *a) || super::HUD_DEPTH.iter().any(|d| d.0 == *a); // in-place edits, not hooks
-        assert!(p.iter().all(|(a, old, new)| old.len() == new.len() && *a < at && (cam(a) || new[0] == 0xe9)));
+        let cam = |a: &usize| {
+            super::MAP_CAM_SIZE.iter().any(|m| m.0 == *a)
+                || super::HUD_DEPTH.iter().any(|d| d.0 == *a)
+        }; // in-place edits, not hooks
+        assert!(
+            p.iter().all(|(a, old, new)| old.len() == new.len()
+                && *a < at
+                && (cam(a) || new[0] == 0xe9))
+        );
     }
 
     #[test]
@@ -1296,11 +2033,15 @@ mod tests {
         assert!(super::is_game_image((0x6AF783D4, 0xB06D000), &read));
         // Unknown build with .exe export name is accepted
         img[0x240..0x240 + 25].copy_from_slice(b"game_scarlett_master.exe\0");
-        assert!(super::is_game_image((0x11111111, 0xB06D000), &|rva, n| img.get(rva..rva + n).map(|b| b.to_vec())));
+        assert!(super::is_game_image((0x11111111, 0xB06D000), &|rva, n| img
+            .get(rva..rva + n)
+            .map(|b| b.to_vec())));
         // Unknown build with .xbld section is accepted even without export name
         img[0x240..0x240 + 16].copy_from_slice(b"nvgpucomp64.dll\0");
         img[0x188..0x188 + 6].copy_from_slice(b".xbld\0");
-        assert!(super::is_game_image((0x11111111, 0xB06D000), &|rva, n| img.get(rva..rva + n).map(|b| b.to_vec())));
+        assert!(super::is_game_image((0x11111111, 0xB06D000), &|rva, n| img
+            .get(rva..rva + n)
+            .map(|b| b.to_vec())));
     }
 
     #[test]
@@ -1321,8 +2062,18 @@ mod tests {
         };
         let patches = super::disable_fsr_4k(&read, true);
         assert_eq!(patches.len(), 5);
-        assert_eq!(patches[0], (0x007e_9421, super::hex("b807000000"), super::hex("b806000000")));
-        assert_eq!(patches[1], (0x007e_9426, super::hex("909090"), super::hex("0f45c1")));
+        assert_eq!(
+            patches[0],
+            (
+                0x007e_9421,
+                super::hex("b807000000"),
+                super::hex("b806000000")
+            )
+        );
+        assert_eq!(
+            patches[1],
+            (0x007e_9426, super::hex("909090"), super::hex("0f45c1"))
+        );
         assert_eq!(patches[2].0, 0x028e_f69a);
         assert_eq!(super::disable_fsr_4k(&read, false).len(), 4);
     }
@@ -1334,7 +2085,7 @@ mod output_tests {
     fn output_dump() {
         let (at, old, new) = super::output(7680, 4320);
         assert_eq!((at, old.len(), new.len()), (0x224352b, 61, 61));
-        std::fs::write("/tmp/out_patch.bin", &new).unwrap();
+        std::fs::write(std::env::temp_dir().join("out_patch.bin"), &new).unwrap();
     }
 
     #[test]
@@ -1354,7 +2105,13 @@ mod output_tests {
 mod pool_tests {
     fn pool_after(cur: &str) -> Option<Vec<u8>> {
         let cur = super::hex(cur);
-        let read = |at: usize, n: usize| Some(if at == 0x247ad45 { cur.clone() } else { vec![0; n] });
+        let read = |at: usize, n: usize| {
+            Some(if at == 0x247ad45 {
+                cur.clone()
+            } else {
+                vec![0; n]
+            })
+        };
         let p = super::resolution((2560, 1080), (5120, 2160), None, false, &read)?;
         p.into_iter().find(|x| x.0 == 0x247ad45).map(|x| x.2)
     }
@@ -1364,10 +2121,16 @@ mod pool_tests {
         // Dar***'s Series X 1440 image: ecx = 94 MB, which also holds the UI plane. Both grow to fit 2560x1080
         // with its 5120x2160 UI (two buffers each, 12 bytes/px: about 168 MB), never below what was there.
         let new = pool_after("b800002005b90000e005").unwrap();
-        let (s, x) = (u32::from_le_bytes(new[1..5].try_into().unwrap()), u32::from_le_bytes(new[6..10].try_into().unwrap()));
+        let (s, x) = (
+            u32::from_le_bytes(new[1..5].try_into().unwrap()),
+            u32::from_le_bytes(new[6..10].try_into().unwrap()),
+        );
         assert!(s > 0x5e00000 && x == s, "{s:#x} {x:#x}");
         // Stock Series X (64 MB, UI plane elsewhere) stays as it was.
-        assert_eq!(pool_after("b800002005b900000004").unwrap()[6..], 0x4000000u32.to_le_bytes());
+        assert_eq!(
+            pool_after("b800002005b900000004").unwrap()[6..],
+            0x4000000u32.to_le_bytes()
+        );
     }
 
     #[test]
@@ -1381,15 +2144,27 @@ mod pool_tests {
             })
         };
         let heaps = [0x6186250 + 8 + 16, 0x6186250 + 0x50 + 8 + 16];
-        let capacity = |at: usize| at == 0x247ad45 || at == 0x1d488ac || at == 0x193e1e3 || at == 0x193e202 || heaps.contains(&at);
+        let capacity = |at: usize| {
+            at == 0x247ad45
+                || at == 0x1d488ac
+                || at == 0x193e1e3
+                || at == 0x193e202
+                || heaps.contains(&at)
+        };
         // 3840x2400 at 2/3 is past 4K's pixels: pool_px is Some, as for the heaviest 16:10 choice.
         let px = Some(3840 * 2400);
         let unhosted = super::resolution((3840, 2400), (3840, 2400), px, false, &read).unwrap();
         assert!(unhosted.iter().any(|p| capacity(p.0)));
         let hosted = super::resolution((3840, 2400), (3840, 2400), px, true, &read).unwrap();
-        assert!(!hosted.iter().any(|p| capacity(p.0)), "{:x?}", hosted.iter().map(|p| p.0).collect::<Vec<_>>());
+        assert!(
+            !hosted.iter().any(|p| capacity(p.0)),
+            "{:x?}",
+            hosted.iter().map(|p| p.0).collect::<Vec<_>>()
+        );
         // The resolution and aspect patches are still made.
-        assert!(hosted.iter().any(|p| p.0 == 0x224352b) && hosted.iter().any(|p| p.0 == super::FALLBACK));
+        assert!(
+            hosted.iter().any(|p| p.0 == 0x224352b)
+                && hosted.iter().any(|p| p.0 == super::FALLBACK)
+        );
     }
 }
-
