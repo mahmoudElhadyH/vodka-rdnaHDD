@@ -317,7 +317,7 @@ impl File {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, ReOpenFile};
         const GENERIC_READ: u32 = 0x8000_0000;
-        let direct = hdd::direct_io_enabled(self.is_hdd)
+        let mut direct = hdd::direct_io_enabled(self.is_hdd)
             && !self.direct_disabled.load(Ordering::Acquire);
         let flags = if direct { FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING } else { 0 };
         // SAFETY: `self.file` is an open handle; the reopened handle is owned by us.
@@ -325,6 +325,7 @@ impl File {
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             if direct {
                 self.direct_disabled.store(true, Ordering::Release);
+                direct = false;
                 tracing::warn!(error = %std::io::Error::last_os_error(), "dstorage: Direct I/O handle unavailable; falling back to buffered reads");
                 // SAFETY: same live source handle, now reopened with buffered flags.
                 handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
@@ -337,7 +338,7 @@ impl File {
             return None;
         }
         // SAFETY: freshly opened handle owned exclusively by this `File`.
-        Some((unsafe { std::fs::File::from_raw_handle(handle) }, direct && !self.direct_disabled.load(Ordering::Acquire)))
+        Some((unsafe { std::fs::File::from_raw_handle(handle) }, direct))
     }
 }
 
