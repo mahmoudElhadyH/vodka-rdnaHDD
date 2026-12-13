@@ -1644,6 +1644,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
                 if !entry.direct_disabled.swap(true, Ordering::AcqRel) {
                     tracing::warn!(%error, path = %entry.name, "dstorage: Direct I/O read failed; retrying through buffered I/O");
                 }
+                waited = 0;
                 hdd::read_at(file_id, class, request.offset, out, |buf, at| {
                     let mut local_done = 0;
                     while local_done < buf.len() {
