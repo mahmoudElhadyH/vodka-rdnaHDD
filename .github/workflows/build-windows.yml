@@ -44,15 +44,13 @@ jobs:
           cache-dependency-path: launcher/pnpm-lock.yaml
 
       - name: Install launcher dependencies
-        working-directory: launcher
-        run: pnpm install --frozen-lockfile
+        run: pnpm --dir launcher install --frozen-lockfile
 
       - name: Build VODKA runtime
         run: cargo build --release --locked -p larp
 
       - name: Build MahmoudElhady launcher
-        working-directory: launcher
-        run: pnpm tauri build --no-bundle
+        run: pnpm --dir launcher tauri build --no-bundle
 
       - name: Assemble portable ZIP
         shell: pwsh
