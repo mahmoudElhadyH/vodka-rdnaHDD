@@ -176,11 +176,93 @@ pub(crate) fn set_cache_dir_ssd(is_ssd: bool) {
     CACHE_ON_SSD.store(is_ssd, Ordering::Release);
 }
 
-pub(crate) fn use_stream_motion(address: usize) {
-    STREAM_MOTION.store(address, Ordering::Release);
+pub(crate) fn use_stream_motion(
+    motion: usize,
+    stream_dist: usize,
+    pool_used: usize,
+    pool_budget: usize,
+    pool_pressure: usize,
+) {
+    STREAM_MOTION.store(motion, Ordering::Release);
+    STREAM_DIST.store(stream_dist, Ordering::Release);
+    STREAM_POOL_USED.store(pool_used, Ordering::Release);
+    STREAM_POOL_BUDGET.store(pool_budget, Ordering::Release);
+    STREAM_POOL_PRESSURE.store(pool_pressure, Ordering::Release);
 }
 
 static STREAM_MOTION: AtomicUsize = AtomicUsize::new(0);
+static STREAM_DIST: AtomicUsize = AtomicUsize::new(0);
+static STREAM_POOL_USED: AtomicUsize = AtomicUsize::new(0);
+static STREAM_POOL_BUDGET: AtomicUsize = AtomicUsize::new(0);
+static STREAM_POOL_PRESSURE: AtomicUsize = AtomicUsize::new(0);
+static STREAM_DIST_STOCK_READY: AtomicBool = AtomicBool::new(false);
+static STREAM_DIST_STOCK_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn stream_prefetch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_STREAM_PREFETCH")
+            .ok()
+            .map(|v| matches!(v.trim(), "1" | "on" | "true"))
+            .unwrap_or_else(|| matches!(mode(), Mode::Full))
+    })
+}
+
+/// Hydra's camera-velocity lookahead curve: only expand when memory headroom
+/// is green and the title reports at least 8 m/s; cap the target at 55 m.
+fn stream_distance_bias(speed_mps: f32, headroom_tier: u8, stock_dist: f32) -> f32 {
+    if headroom_tier < 2 || !speed_mps.is_finite() || speed_mps < 8.0 {
+        return stock_dist;
+    }
+    let t = ((speed_mps - 8.0) / 30.0).clamp(0.0, 1.0);
+    let target_max = stock_dist.max(55.0);
+    stock_dist + (target_max - stock_dist) * t
+}
+
+/// Adjusts the game's own texture-streaming distance rather than guessing
+/// archive offsets. The executable hash table supplies every address.
+fn update_stream_distance() {
+    let address = STREAM_DIST.load(Ordering::Acquire);
+    if address == 0 {
+        return;
+    }
+    if !STREAM_DIST_STOCK_READY.load(Ordering::Acquire) {
+        // SAFETY: the pointer is an RVA from the hash-verified executable table.
+        let stock = unsafe { (address as *const f32).read_volatile() };
+        if !stock.is_finite() || stock <= 0.0 {
+            return;
+        }
+        STREAM_DIST_STOCK_BITS.store(stock.to_bits(), Ordering::Relaxed);
+        STREAM_DIST_STOCK_READY.store(true, Ordering::Release);
+    }
+    let stock = f32::from_bits(STREAM_DIST_STOCK_BITS.load(Ordering::Acquire));
+    if !stream_prefetch_enabled() {
+        // SAFETY: the same verified game global; restore the captured stock value.
+        unsafe { (address as *mut f32).write_volatile(stock) };
+        return;
+    }
+    let used_at = STREAM_POOL_USED.load(Ordering::Acquire);
+    let budget_at = STREAM_POOL_BUDGET.load(Ordering::Acquire);
+    let pressure_at = STREAM_POOL_PRESSURE.load(Ordering::Acquire);
+    // SAFETY: all three addresses are globals from the same hash-verified title table.
+    let (used, budget, pressure) = unsafe {
+        (
+            (used_at as *const u64).read_volatile(),
+            (budget_at as *const u64).read_volatile(),
+            (pressure_at as *const u8).read_volatile(),
+        )
+    };
+    let tier = if pressure != 0 || budget == 0 || used.saturating_mul(10) >= budget.saturating_mul(9) {
+        0
+    } else if used.saturating_mul(10) >= budget.saturating_mul(8) {
+        1
+    } else {
+        2
+    };
+    let biased = stream_distance_bias(camera_speed_mps(), tier, stock);
+    // SAFETY: the pointer is the verified g_TexStreamDist float global.
+    unsafe { (address as *mut f32).write_volatile(biased) };
+}
 
 /// Reads the title's verified stream-motion speed (+0x10) when the build table
 /// has supplied its global. A missing or invalid sample safely means "slow".
@@ -395,6 +477,7 @@ pub(crate) fn read_at(
     file_id: u64, class: u8, offset: u64, out: &mut [u8],
     mut raw: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
 ) -> std::io::Result<()> {
+    update_stream_distance();
     let mut done = 0usize;
     while done < out.len() {
         let len = (out.len() - done).min(PREEMPT);
@@ -417,6 +500,15 @@ pub(crate) fn read_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_velocity_expands_stream_distance_only_with_green_headroom() {
+        assert_eq!(stream_distance_bias(7.9, 2, 30.0), 30.0);
+        assert_eq!(stream_distance_bias(25.0, 1, 30.0), 30.0);
+        assert_eq!(stream_distance_bias(8.0, 2, 30.0), 30.0);
+        assert!((stream_distance_bias(38.0, 2, 30.0) - 55.0).abs() < 0.001);
+        assert_eq!(stream_distance_bias(38.0, 0, 30.0), 30.0);
+    }
 
     #[test]
     fn request_classes_keep_animation_normal_and_prioritize_world_data() {
