@@ -179,6 +179,14 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
+    // Raw streaming cache is enabled only when this store is on an SSD. The
+    // decoded BCPack store remains available on either drive.
+    let _ = std::fs::create_dir_all(&dir);
+    let cache_ssd = super::hdd::cache_dir_is_ssd(&dir).unwrap_or(false);
+    super::hdd::set_cache_dir_ssd(cache_ssd);
+    if !cache_ssd {
+        tracing::info!(dir = %dir.display(), "dstorage: raw SSD stream cache disabled (cache directory is not confirmed on an SSD)");
+    }
     let cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
     let store = Store::new(&dir, cap);
     if STORE.set(store).is_err() {
