@@ -409,6 +409,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn request_classes_keep_animation_normal_and_prioritize_world_data() {
+        assert_eq!(classify_path(r"G:\\game\\audio.rpf"), 0);
+        assert_eq!(classify_path(r"G:\\game\\movies.rpf"), 0);
+        assert_eq!(classify_path(r"G:\\game\\anim.rpf"), 1);
+        assert_eq!(classify_path(r"G:\\game\\ttdb_maps.ttpf"), 1);
+        assert_eq!(classify_path(r"G:\\game\\collision.rpf"), 2);
+        assert_eq!(classify_path(r"G:\\game\\roads.ybn"), 2);
+    }
+
+    #[test]
     fn read_ahead_serves_adjacent_reads_from_memory() {
         let mut c = Cache::new();
         let mut disk_reads = 0;
