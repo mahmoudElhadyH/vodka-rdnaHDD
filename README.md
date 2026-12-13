@@ -276,6 +276,19 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
 | `LARP_DLSS_KEEP_SR=0` | Release Super Resolution while Ray Reconstruction is active to conserve VRAM. A transition can take longer. |
 
+### HDD world streaming and the Streaming Pool
+
+When DirectStorage opens a file on a volume Windows identifies as a rotating HDD, the default Soft HDD path:
+
+- Orders raw reads by urgency and C-LOOK disk position. Navigation, collision, bounds and road data are urgent; ordinary world archives and texture databases (including buildings, vegetation, vehicles and pedestrians) remain normal; audio and video are background.
+- Splits a large request into 512 KiB extents so urgent work can take the disk between chunks.
+- Uses up to sixteen 256 KiB read-ahead slots (4 MiB total, allocated only when needed) for small reads from .ttpf texture archives and levels.rpf.
+- Limits normal/background HDD reads to two concurrent requests and 8 MiB per 50 ms window. A worker split keeps other DirectStorage threads available for SSD, memory and decoded-cache hits.
+
+Camera velocity also biases the existing texture mip-band selection outward while the title's Streaming Pool, VRAM and available physical RAM have headroom. The controller reads the title's actual pool counters and starvation latch; it never replaces the pager's elastic budget or increases the pool directly. When memory headroom falls, it restores the stock texture distance. This prefetch changes texture mip timing, not object visibility or model LOD.
+
+The persistent 20 GiB SSD cache remains a decoded BCPack-result cache, not a cache of every raw game file. The first read of uncached HDD data still depends on the physical disk. Set the launcher Cache Directory to an SSD to benefit from repeated loads. Use `LARP_DSTORAGE_PRIO_HDD=off` or `LARP_STREAM_PREFETCH=0` to compare with the respective stock path; `force` is intended only for testing when automatic HDD detection cannot identify the device.
+
 Scheduling, pipeline retention and long-frame diagnostics incorporate work from [recompdev/Tequila v0.1.0](https://github.com/recompdev/tequila/tree/b1bafc74a939a183e36f98b175cb277c15a50b1f) under the GNU GPL.
 
 ## Build from source

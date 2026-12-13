@@ -652,6 +652,22 @@ impl Drop for Kept {
 }
 
 impl Wanted<'_> {
+    /// A lock-light hint used by the HDD worker split: it admits a request to
+    /// a fast worker when its decoded result is already indexed on the SSD.
+    /// The normal get() path still validates the complete record before use.
+    pub(crate) fn might_hit(&self) -> bool {
+        if STATE.load(Acquire) != READY {
+            return false;
+        }
+        STORE.get().is_some_and(|store| {
+            store
+                .index
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&self.key)
+        })
+    }
+
     /// The stored result, checked, if there is one.
     pub(crate) fn get(&self) -> Option<Stored> {
         if STATE.load(Acquire) != READY {

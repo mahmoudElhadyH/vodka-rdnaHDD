@@ -54,6 +54,31 @@ pub(super) struct FileInfo {
     read_ahead: bool,
 }
 
+static HDD_DETECTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkerPolicy {
+    Any,
+    UrgentOnly,
+    FastOnly,
+}
+
+/// Keeps at least two DirectStorage workers off ordinary HDD misses when the
+/// machine has enough workers. Those workers can continue serving SSD, memory
+/// and decoded-cache hits while the HDD lane is doing its seek-ordered reads.
+pub(super) fn worker_policy(index: usize, workers: usize) -> WorkerPolicy {
+    if !HDD_DETECTED.load(std::sync::atomic::Ordering::Relaxed) {
+        WorkerPolicy::Any
+    } else if index == 0 || workers <= 1 {
+        WorkerPolicy::Any
+    } else if index == 1 && workers >= 3 {
+        WorkerPolicy::UrgentOnly
+    } else {
+        WorkerPolicy::FastOnly
+    }
+}
+
 impl FileInfo {
     pub(super) fn new(file: &std::fs::File, path: &str) -> Self {
         let selected = match mode() {
@@ -62,6 +87,7 @@ impl FileInfo {
             Mode::Auto => file_is_hdd(file).unwrap_or(false),
         };
         if selected {
+            HDD_DETECTED.store(true, std::sync::atomic::Ordering::Relaxed);
             static LOGGED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -81,6 +107,10 @@ impl FileInfo {
 
     pub(super) fn is_hdd(&self) -> bool {
         self.hdd
+    }
+
+    pub(super) fn class(&self) -> u8 {
+        self.class
     }
 }
 

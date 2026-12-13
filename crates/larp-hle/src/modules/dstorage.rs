@@ -547,14 +547,17 @@ fn scheduler() -> Option<&'static Scheduler> {
                 },
                 |n| n.clamp(1, 64),
             );
-        let started = (0..workers)
-            .filter(|i| {
-                std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
-                    .is_ok()
-            })
-            .count();
+        let mut started = 0usize;
+        for worker_index in 0..workers {
+            let name = format!("dstorage {worker_index}");
+            if std::thread::Builder::new()
+                .name(name)
+                .spawn(move || work(scheduler, worker_index, workers))
+                .is_ok()
+            {
+                started += 1;
+            }
+        }
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
@@ -588,7 +591,7 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, worker_index: usize, worker_count: usize) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
@@ -602,7 +605,8 @@ fn work(scheduler: &'static Scheduler) {
     }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let policy = hdd::worker_policy(worker_index, worker_count);
+        let Some(mut job) = lanes.start_for(policy) else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -637,18 +641,51 @@ fn work(scheduler: &'static Scheduler) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        // Wake fast-only / urgent-only workers to re-evaluate queue fronts
+        // after an HDD request completes or staging room becomes available.
+        scheduler.work.notify_all();
+    }
+}
+
+fn worker_can_take(policy: hdd::WorkerPolicy, queued: &QueuedRequest) -> bool {
+    if policy == hdd::WorkerPolicy::Any {
+        return true;
+    }
+    let Some(source) = queued.request.file_source() else {
+        return true;
+    };
+    // SAFETY: QueuedRequest holds a reference to this open file until the job
+    // leaves the scheduler, so its FileInfo and optional store identity stay live.
+    let file = unsafe { &*source };
+    if !file.state.hdd.is_hdd() {
+        return true;
+    }
+    // A decoded-result cache candidate is SSD work even when its source archive
+    // is on HDD. might_hit is only a hint; execute() still validates the record.
+    let cache_hit_candidate = store::wanted(&queued.request, file.state.id.as_ref())
+        .is_some_and(|wanted| wanted.might_hit());
+    if cache_hit_candidate {
+        return true;
+    }
+    match policy {
+        hdd::WorkerPolicy::Any => true,
+        hdd::WorkerPolicy::UrgentOnly => file.state.hdd.class() == 2,
+        hdd::WorkerPolicy::FastOnly => false,
     }
 }
 
 impl Lanes {
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any). If the winning lane's
-    /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
-    /// smaller front requests from other lanes to bypass, then pauses bypasses
-    /// until in-flight staging drains enough for the blocked winner (or
-    /// `staged == 0` for oversized requests).
+    /// Default worker policy: no HDD lane split. Tests and callers that need
+    /// all queued requests retain the original scheduler behavior.
     fn start(&mut self) -> Option<Job> {
+        self.start_for(hdd::WorkerPolicy::Any)
+    }
+
+    /// Starts the next eligible request of the least virtual-time queue.
+    /// Hydra Soft mode keeps ordinary HDD misses on worker 0, lets worker 1
+    /// also serve urgent collision/road requests, and leaves other workers
+    /// available for SSD, memory and decoded-cache hits.
+    fn start_for(&mut self, policy: hdd::WorkerPolicy) -> Option<Job> {
         if let Some(blocked) = self.blocked {
             let still_front = self
                 .lanes
@@ -671,6 +708,9 @@ impl Lanes {
             .iter()
             .filter_map(|(&id, l)| {
                 let (seq, req, _, _) = l.reads.front()?;
+                if !worker_can_take(policy, req) {
+                    return None;
+                }
                 Some((key(l, *seq), id, *seq, staging_bytes(req)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
@@ -701,7 +741,8 @@ impl Lanes {
                 .iter()
                 .filter_map(|(&id, l)| {
                     let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                    (worker_can_take(policy, req) && fits(staging_bytes(req)))
+                        .then_some((key(l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
                 .map(|(_, id)| id)
