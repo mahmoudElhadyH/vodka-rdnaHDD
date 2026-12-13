@@ -594,8 +594,14 @@ pub fn use_cache(dir: std::path::PathBuf) {
 }
 
 /** Supplies the hash-verified title stream-motion global for camera-aware HDD throttling. */
-pub fn use_stream_motion(address: usize) {
-    hdd::use_stream_motion(address);
+pub fn use_stream_motion(
+    motion: usize,
+    stream_dist: usize,
+    pool_used: usize,
+    pool_budget: usize,
+    pool_pressure: usize,
+) {
+    hdd::use_stream_motion(motion, stream_dist, pool_used, pool_budget, pool_pressure);
 }
 
 /// Requests waiting for a worker and running, over every queue.
