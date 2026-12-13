@@ -274,8 +274,9 @@ struct File {
     file: std::fs::File,
     /// Per-worker reopened handles so concurrent `seek_read` calls don't
     /// serialize on Windows' kernel `FILE_OBJECT` lock (#3951, ~4x faster).
-    readers: Mutex<Vec<std::fs::File>>,
+    readers: Mutex<Vec<(std::fs::File, bool)>>,
     no_readers: AtomicBool,
+    direct_disabled: AtomicBool,
     /// Unique per-open-file key; unlike the COM pointer it cannot alias after allocator reuse.
     cache_id: u64,
     /// Original path, used to assign conservative HDD request priority.
@@ -295,6 +296,7 @@ impl File {
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
+            direct_disabled: AtomicBool::new(false),
             cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed).max(1),
             name: name.to_lowercase().into_boxed_str(),
             is_hdd,
@@ -302,7 +304,7 @@ impl File {
         }
     }
 
-    fn reader(&self) -> Option<std::fs::File> {
+    fn reader(&self) -> Option<(std::fs::File, bool)> {
         if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Some(reader);
         }
@@ -311,10 +313,21 @@ impl File {
         }
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, ReOpenFile};
         const GENERIC_READ: u32 = 0x8000_0000;
+        let direct = hdd::direct_io_enabled(self.is_hdd)
+            && !self.direct_disabled.load(Ordering::Acquire);
+        let flags = if direct { FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING } else { 0 };
         // SAFETY: `self.file` is an open handle; the reopened handle is owned by us.
-        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+        let mut handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, flags) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            if direct {
+                self.direct_disabled.store(true, Ordering::Release);
+                tracing::warn!(error = %std::io::Error::last_os_error(), "dstorage: Direct I/O handle unavailable; falling back to buffered reads");
+                // SAFETY: same live source handle, now reopened with buffered flags.
+                handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+            }
+        }
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             if !self.no_readers.swap(true, Ordering::Relaxed) {
                 tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: ReOpenFile failed; using shared handle");
@@ -322,7 +335,7 @@ impl File {
             return None;
         }
         // SAFETY: freshly opened handle owned exclusively by this `File`.
-        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+        Some((unsafe { std::fs::File::from_raw_handle(handle) }, direct && !self.direct_disabled.load(Ordering::Acquire)))
     }
 }
 
