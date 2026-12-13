@@ -29,7 +29,7 @@ BCPack store, mip landing, or destination tracking.
   it smoothly expands the game's own texture streaming distance up to 55 m only
   while the stream pool has green headroom; yellow/red pressure restores stock.
 - In `soft` and `full` modes, normal/background HDD traffic is limited to
-  8 MiB per 50 ms per lane while camera speed is at least 8 m/s. Urgent world
+  8 MiB per 50 ms for normal assets and 2 MiB per 50 ms for background media while camera speed is at least 8 m/s. Urgent world
   reads bypass the throttle.
 - Retains VODKA's existing weighted queue scheduler, staging budget, bounded
   head-of-line bypass, RAM-aware worker count, thread priority, mip landing,
