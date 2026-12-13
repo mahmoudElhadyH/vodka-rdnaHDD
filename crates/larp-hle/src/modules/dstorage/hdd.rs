@@ -67,6 +67,8 @@ fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("LARP_DSTORAGE_HDD").ok().as_deref().map(str::trim) {
         Some("0" | "off" | "false") => Mode::Off,
+        Some("soft") => Mode::Soft,
+        Some("full") => Mode::Full,
         Some("1" | "on" | "true" | "force") => Mode::Force,
         _ => Mode::Auto,
     })
@@ -144,10 +146,11 @@ pub(crate) fn enabled(is_hdd: bool) -> bool {
 pub(crate) fn raw_cache_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        matches!(mode(), Mode::Full)
-            || std::env::var("LARP_DSTORAGE_RAW_CACHE")
-                .ok()
-                .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        CACHE_ON_SSD.load(Ordering::Acquire)
+            && (matches!(mode(), Mode::Full)
+                || std::env::var("LARP_DSTORAGE_RAW_CACHE")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true")))
     })
 }
 
