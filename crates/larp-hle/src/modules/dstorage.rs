@@ -1208,7 +1208,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let size = request.source_size as usize;
         // Raw SSD cache: small file-backed reads only. The key includes file
         // identity, offset, source/destination sizes and request options.
-        let wanted = (options & MEMORY_SOURCE == 0 && hdd::raw_cache_enabled())
+        let wanted = (options & MEMORY_SOURCE == 0 && file_is_hdd(request) && hdd::raw_cache_enabled())
             .then(|| store::wanted(request, file_id(request)))
             .flatten();
         if let Some(stored) = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get())) {
@@ -1292,6 +1292,16 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         "dstorage: request done"
     );
     Ok(Served::Decoded)
+}
+
+/// Whether a request's source is backed by a physical HDD.
+fn file_is_hdd(request: &Request) -> bool {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return false;
+    }
+    // SAFETY: file sources are the DirectStorage file objects created above;
+    // the title keeps the COM object alive through request completion.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.is_hdd
 }
 
 /// The store's name for a request's file (none for a memory source).
