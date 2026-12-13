@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -36,6 +36,7 @@ use larp_gpu::mips::Destination;
 
 mod stats;
 mod store;
+mod hdd;
 
 use stats::{Phase, Served, Stamp};
 
@@ -157,7 +158,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id));
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id, &name));
     put(out, file)
 }
 
@@ -275,17 +276,28 @@ struct File {
     /// serialize on Windows' kernel `FILE_OBJECT` lock (#3951, ~4x faster).
     readers: Mutex<Vec<std::fs::File>>,
     no_readers: AtomicBool,
+    /// Unique per-open-file key; unlike the COM pointer it cannot alias after allocator reuse.
+    cache_id: u64,
+    /// Original path, used to assign conservative HDD request priority.
+    name: Box<str>,
+    /// Physical seek-penalty result, detected once when the file opens.
+    is_hdd: bool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
 }
 
 impl File {
-    fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
+    fn new(file: std::fs::File, id: Option<store::FileId>, name: &str) -> Self {
+        static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+        let is_hdd = hdd::file_is_hdd(&file).unwrap_or(false);
         Self {
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
+            cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed).max(1),
+            name: name.to_lowercase().into_boxed_str(),
+            is_hdd,
             id,
         }
     }
@@ -564,6 +576,11 @@ impl Scheduler {
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
+}
+
+/** Supplies the hash-verified title stream-motion global for camera-aware HDD throttling. */
+pub fn use_stream_motion(address: usize) {
+    hdd::use_stream_motion(address);
 }
 
 /// Requests waiting for a worker and running, over every queue.
@@ -1194,16 +1211,29 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        // A file read into a title address is the kernel's write, and the
-        // kernel does not fault into the GPU side's guard: a block guarded
-        // again between `kernel_write_begins` and the read (the guard over all
-        // the views of a page protects other views from other threads) made
-        // the read fail with ERROR_INVALID_USER_BUFFER, and the title stops
-        // at the failed request (runs amd-C and amd-C2, seconds after the
-        // world's first frame). It is read beside and copied in: our copy
-        // faults into the guard like the title's own writes.
+        // Raw SSD cache: small file-backed reads only. The key includes file
+        // identity, offset, source/destination sizes and request options.
+        let wanted = (options & MEMORY_SOURCE == 0 && file_is_hdd(request) && hdd::raw_cache_enabled())
+            .then(|| store::wanted(request, file_id(request)))
+            .flatten();
+        if let Some(stored) = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get())) {
+            let bytes = stored.bytes();
+            if bytes.len() == size {
+                stats::timed(Phase::Write, || {
+                    into_destination(request, into, size, |out| {
+                        out.copy_from_slice(bytes);
+                        Ok(size)
+                    })
+                })?;
+                return Ok(Served::Stored);
+            }
+        }
+
+        // A file read into a title address is bounced and copied through the
+        // guarded destination path, just as before this cache was introduced.
         let bounce = options & MEMORY_SOURCE == 0;
-        return stats::timed(Phase::Write, || {
+        let mut kept = None;
+        stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if !bounce {
                     return read_into(request, out).map(|()| size);
@@ -1211,11 +1241,17 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 let mut data = vec![0; size];
                 read_into(request, &mut data)?;
                 out.copy_from_slice(&data);
+                if let Some(wanted) = &wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&data));
+                }
                 Ok(size)
             })
         })
-        .map(|()| Served::Plain)
-        .map_err(|hr| fail(hr, "copying"));
+        .map_err(|hr| fail(hr, "copying"))?;
+        if let (Some(wanted), Some(kept)) = (wanted, kept) {
+            wanted.put(kept);
+        }
+        return Ok(Served::Plain);
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
@@ -1261,6 +1297,16 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         "dstorage: request done"
     );
     Ok(Served::Decoded)
+}
+
+/// Whether a request's source is backed by a physical HDD.
+fn file_is_hdd(request: &Request) -> bool {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return false;
+    }
+    // SAFETY: file sources are the DirectStorage file objects created above;
+    // the title keeps the COM object alive through request completion.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.is_hdd
 }
 
 /// The store's name for a request's file (none for a memory source).
@@ -1471,22 +1517,41 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let file = owned.as_ref().unwrap_or(&entry.file);
     let mut done = 0;
     let mut waited = 0;
-    let result = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            // Windows out of a kernel resource for the moment (seen on PCs
-            // short of memory as hundreds of failed reads, then the title's
-            // assertion): wait and read again, for about two seconds at most.
-            Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
-                retried(&error);
-                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
-                waited += 1;
+    let result = if hdd::enabled(entry.is_hdd) {
+        // The DirectStorage file object is reference-held for the whole job;
+        // its monotonic cache ID cannot alias a later file after allocator reuse.
+        let file_id = entry.cache_id;
+        let class = hdd::classify_path(&entry.name);
+        hdd::read_at(file_id, class, request.offset, out, |buf, at| {
+            let mut local_done = 0;
+            while local_done < buf.len() {
+                match file.seek_read(&mut buf[local_done..], at + local_done as u64) {
+                    Ok(0) => return if local_done == 0 { Ok(0) } else { Ok(local_done) },
+                    Ok(n) => local_done += n,
+                    Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
+                        retried(&error);
+                        std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                        waited += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            Err(error) => break Err(from_win32(&error)),
+            Ok(local_done)
+        }).map_err(|error| if error.kind() == std::io::ErrorKind::UnexpectedEof { END_OF_FILE } else { from_win32(&error) })
+    } else {
+        loop {
+            if done == out.len() { break Ok(()); }
+            match file.seek_read(&mut out[done..], request.offset + done as u64) {
+                Ok(0) => break Err(END_OF_FILE),
+                Ok(n) => done += n,
+                // Retry transient Windows resource exhaustion instead of failing a streaming batch.
+                Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
+                    retried(&error);
+                    std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                    waited += 1;
+                }
+                Err(error) => break Err(from_win32(&error)),
+            }
         }
     };
     if let Some(reader) = owned {
