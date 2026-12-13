@@ -360,14 +360,13 @@ fn update_stream_distance() {
         unsafe { (address as *mut f32).write_volatile(stock) };
         return;
     };
-    let tier =
-        if pressure != 0 || budget == 0 || used.saturating_mul(10) >= budget.saturating_mul(9) {
-            0
-        } else if used.saturating_mul(10) >= budget.saturating_mul(8) {
-            1
-        } else {
-            2
-        };
+    let tier = if pressure || budget == 0 || used.saturating_mul(10) >= budget.saturating_mul(9) {
+        0
+    } else if used.saturating_mul(10) >= budget.saturating_mul(8) {
+        1
+    } else {
+        2
+    };
     let biased = stream_distance_bias(camera_speed_mps(), tier, stock);
     // SAFETY: the pointer is the verified g_TexStreamDist float global.
     unsafe { (address as *mut f32).write_volatile(biased) };
@@ -919,7 +918,7 @@ fn read_prefetched_ssd_blocks(file: &super::store::FileId, offset: u64, out: &mu
     }
     let Some(end) = offset
         .checked_add(out.len() as u64)
-        .filter(|end| *end <= file.size)
+        .filter(|end| *end <= file.size())
     else {
         return false;
     };

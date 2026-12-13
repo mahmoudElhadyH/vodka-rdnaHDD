@@ -578,6 +578,10 @@ impl FileId {
             time: meta.last_write_time(),
         })
     }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -587,7 +591,7 @@ fn fnv(bytes: &[u8]) -> u64 {
 }
 
 /// What decides a request's decoded bytes.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key([u8; KEY]);
 
 impl Hash for Key {
