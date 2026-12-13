@@ -1,8 +1,9 @@
 //! HDD-aware DirectStorage reads, adapted from Victory-Hydra's C-LOOK arbiter
 //! and bounded 256 KiB read-ahead cache. This module is deliberately isolated:
-//! SSDs and the stock read path remain unchanged unless explicitly enabled.
+//! HDDs are detected from the backing volume's seek-penalty property; SSDs keep
+//! the stock read path. LARP_DSTORAGE_HDD=1 forces the path, 0 disables it.
 //!
-//! Enable with LARP_DSTORAGE_HDD=1. The cache is bounded to 4 MiB (16 x 256 KiB),
+//! The cache is bounded to 4 MiB (16 x 256 KiB),
 //! allocated lazily, keyed by the lifetime-stable DirectStorage file object and
 //! aligned to 4 KiB. Requests larger than 128 KiB bypass read-ahead.
 
