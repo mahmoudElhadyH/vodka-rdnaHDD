@@ -2801,8 +2801,17 @@ pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether [`set_host_amd`] said the host GPU is AMD's.
 pub fn host_is_amd() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_HOST_AMD.get() {
+        return v;
+    }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -2818,6 +2827,20 @@ pub fn set_host_rdna2(on: bool) {
 /// Whether [`set_host_rdna2`] said the host GPU is an RDNA 2 card.
 pub fn host_is_rdna2() -> bool {
     HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static HOST_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is an RX 9000 card (RDNA 4,
+/// [`super::rdna4_device`]): fast float math stays on there by default
+/// ([`super::amd_strict_fp`]).
+pub fn set_host_rdna4(on: bool) {
+    HOST_RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_rdna4`] said the host GPU is an RDNA 4 card.
+pub fn host_is_rdna4() -> bool {
+    HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A switch that is on for AMD hosts and off for others unless `name` says `0` or `1`.
@@ -3469,7 +3492,8 @@ impl<'a> Lower<'a> {
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            // (by hash: more than the header's, for code that keeps more there: `LDS_BYTES`)
+            s.lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
             // by hash: the LDS the program's own arrays take, short of what the console allocates
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
@@ -4394,12 +4418,18 @@ impl<'a> Lower<'a> {
     /// lane whose number differs in one bit, step by step; two host waves of 32 then exchange
     /// their halves' sums for the last addition. The high half of the result is lane 0's,
     /// which no `v_add_f16` writes.
-    /// That needs every lane of a full wave there to be read: refused where not every lane
-    /// runs, in a thread group that does not fill its waves, and for each half-wave on its
-    /// own (half a sum is no sum).
+    /// On a host wave of 64 lanes where not every lane runs, the lanes that are elsewhere
+    /// count as the console's do (it masks them to +0): a partner's partial sum is read from
+    /// the first lane there is of the partner's run of lanes, and is +0 without one. Two host
+    /// waves of 32 can only exchange where every lane runs: refused elsewhere, in a thread
+    /// group that does not fill its waves, and for each half-wave on its own (half a sum is
+    /// no sum).
     fn half_sum(&mut self, x: V) -> Result<V, Why> {
         const WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
-        let threads = self.s.threads.ok_or("a wave sum of 16-bit floats outside compute")?;
+        let threads = self
+            .s
+            .threads
+            .ok_or("a wave sum of 16-bit floats outside compute")?;
         if threads.iter().product::<u32>() % 64 != 0 {
             return Err("a wave sum of 16-bit floats in a wave that is not full");
         }
@@ -4417,24 +4447,63 @@ impl<'a> Lower<'a> {
         } else {
             all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
         };
-        if !every {
-            if halves {
-                need(self.cur_ir);
-            }
+        if !every && halves {
+            need(self.cur_ir);
             return Err(WHERE);
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
-        let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let lane = self
+            .s
+            .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let (high, low, zero) = (
+            self.s.m.i32(0xFFFF_0000),
+            self.s.m.i32(0xFFFF),
+            self.s.m.i32(0),
+        );
+        // the lanes that are here, when not all are
+        let here = (!every).then(|| {
+            self.s.flags |= flags::WAVE_OPS;
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let yes = self.s.m.bool(true);
+            let r = self
+                .s
+                .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+            (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1))
+        });
+        // `v` of the first lane here of the `n` (a power of two) lanes from `base`: +0 of none
+        let first_of = |l: &mut Self, v: V, base: V, n: u32| {
+            let Some((lo, hi)) = here else {
+                return l.read_lane(v, base);
+            };
+            let (k31, k32) = (l.s.m.i32(31), l.s.m.i32(32));
+            let lower = l.s.m.cmp(c, pred::IULT, base, k32);
+            let word = l.s.m.select(c, lower, lo, hi);
+            let shift = l.s.m.bin(c, Bin::And, base, k31);
+            let word = l.s.m.bin(c, Bin::LShr, word, shift);
+            let run = l.s.m.i32(u32::MAX >> (32 - n));
+            let word = l.s.m.bin(c, Bin::And, word, run);
+            let any = l.s.m.cmp(c, pred::NE, word, zero);
+            let nth =
+                l.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[word]);
+            let from = l.s.m.bin(c, Bin::Add, base, nth);
+            // (no lane there: this one, which is here; the read is not used)
+            let from = l.s.m.select(c, any, from, lane);
+            let got = l.read_lane(v, from);
+            l.s.m.select(c, any, got, zero)
+        };
         let mut sum = x;
         for step in 0..if halves { 5 } else { 6 } {
             let bit = self.s.m.i32(1 << step);
-            let partner = self.s.m.bin(c, Bin::Xor, lane, bit);
-            let theirs = self.read_lane(sum, partner);
+            let mut partner = self.s.m.bin(c, Bin::Xor, lane, bit);
+            if !every {
+                let run = self.s.m.i32(!((1 << step) - 1));
+                partner = self.s.m.bin(c, Bin::And, partner, run);
+            }
+            let theirs = first_of(self, sum, partner, 1 << step);
             sum = self.add_halves(sum, theirs);
         }
-        let (high, low, zero) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF), self.s.m.i32(0));
-        let first = self.read_lane(x, zero);
+        let first = first_of(self, x, zero, 1);
         let first = self.s.m.bin(c, Bin::And, first, high);
         let sum = self.s.m.bin(c, Bin::And, sum, low);
         let mine = self.s.m.bin(c, Bin::Or, first, sum);
@@ -9284,16 +9353,22 @@ impl<'a> Lower<'a> {
         // BatchCullPreSkinnedMeshlets, BatchCullBatchCSMeshlets) reads its
         // batch records, mesh headers and instance transforms this way, so
         // it passed no meshlet and every indirect mesh draw ran empty.
-        // The host's table of strides by heap slot tells a buffer view
-        // (not 0) from anything else, which is still read as a constant
-        // buffer; only the load that fits the slot runs.
+        // The host's table of strides by heap slot distinguishes a buffer view
+        // (1..SLOT_STRIDE_CBV), a genuine constant buffer view
+        // (`SLOT_STRIDE_CBV`), and any non-buffer / null / texture slot (0).
+        // Non-buffer / null slots must not fall back to `cbufferLoadLegacy`:
+        // reading a Texture2D or null texture descriptor (`SQ_IMG_RSRC`) as a
+        // CBV (`SQ_BUF_RSRC`) faults on AMD RDNA hardware.
         let picked = match kind {
             None => self.slot_stride(src)?,
             Some(_) => None,
         };
         if let Some(stride) = picked {
             let zero = self.s.m.i32(0);
-            let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+            let cbv = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
+            let nonzero = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+            let not_cbv = self.s.m.cmp(self.cur, pred::NE, stride, cbv);
+            let is_buffer = self.s.m.bin(self.cur, Bin::And, nonzero, not_cbv);
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
@@ -9322,8 +9397,8 @@ impl<'a> Lower<'a> {
                 raw.push((x, zero));
             }
             let raw = self.end_guarded(at, &raw);
-            let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
-            let at = self.begin_guarded(Some(other));
+            let is_cbv = self.s.m.cmp(self.cur, pred::EQ, stride, cbv);
+            let at = self.begin_guarded(Some(is_cbv));
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
             let mut both = Vec::new();
             for (k, &r) in raw.iter().enumerate() {
@@ -10195,10 +10270,14 @@ impl<'a> Lower<'a> {
             return Some(false);
         }
         let wave = if self.x.native.wave64 { 64 } else { 32 };
+        // Not on an AMD host: AMD's D3D12 shader compiler (`amdxc64.dll`) crashes or faults on
+        // the widened form (RX 9070 XT, `larp-amd` #348 / PR #419); keeping the handle
+        // non-uniform per lane avoids both compiler crashes and world-entry device removals.
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            && !host_is_amd()
             && self.whole_blocks().is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Some(true);
@@ -14957,7 +15036,6 @@ impl<'a> Lower<'a> {
                 None => off,
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
-            let h = self.handle(site, src, false, (11 | u, 0))?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -14969,40 +15047,67 @@ impl<'a> Lower<'a> {
             let k8 = self.s.m.i32(8);
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             if !store {
+                // Guard read-only ResourceHeap raw loads on `t255`: non-buffer /
+                // null / Texture2D slots (`0`) return 0 without reading the
+                // descriptor; heap-indexed CBVs (`SLOT_STRIDE_CBV`) also return
+                // 0 here since `heap_buffers` does not materialize CBV slots
+                // (so the host slot holds a null CBV anyway).
+                let load_guard = if !uav
+                    && !typed
+                    && used.is_none()
+                    && let Some(stride) = heap_stride
+                {
+                    let cbv = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
+                    let nonzero = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+                    let not_cbv = self.s.m.cmp(self.cur, pred::NE, stride, cbv);
+                    let is_buffer = self.s.m.bin(self.cur, Bin::And, nonzero, not_cbv);
+                    Some(match guard {
+                        Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
+                        None => is_buffer,
+                    })
+                } else {
+                    None
+                };
+                let at = self.begin_guarded(load_guard);
+                let h = self.handle(site, src, false, (11 | u, 0))?;
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
                 let dword = |l: &mut Self, at: V| {
+                    let b = l.cur;
                     let r = l.s.op(
-                        c,
+                        b,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
                         l.s.t.res_ret,
                         139,
                         &[h, at, iu, mask, align],
                     );
-                    let f = l.s.m.extract(c, r, 0);
+                    let f = l.s.m.extract(b, r, 0);
                     l.as_int(f)
                 };
+                let b = self.cur;
                 let low = dword(self, aligned);
-                let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
+                let mut x = self.s.m.bin(b, Bin::LShr, low, shift);
                 if bits == 16 {
                     let high = dword(self, next);
-                    let high = self.s.m.bin(c, Bin::Shl, high, k8);
-                    let high = self.s.m.select(c, straddles, high, zero);
-                    x = self.s.m.bin(c, Bin::Or, x, high);
+                    let high = self.s.m.bin(b, Bin::Shl, high, k8);
+                    let high = self.s.m.select(b, straddles, high, zero);
+                    x = self.s.m.bin(b, Bin::Or, x, high);
                 }
-                x = self.s.m.bin(c, Bin::And, x, ones);
+                x = self.s.m.bin(b, Bin::And, x, ones);
                 if signed {
                     let up = self.s.m.i32(32 - bits);
-                    x = self.s.m.bin(c, Bin::Shl, x, up);
-                    x = self.s.m.bin(c, Bin::AShr, x, up);
+                    x = self.s.m.bin(b, Bin::Shl, x, up);
+                    x = self.s.m.bin(b, Bin::AShr, x, up);
                 }
+                let x = self.end_guarded(at, &[(x, zero)])[0];
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
+            let h = self.handle(site, src, false, (11 | u, 0))?;
             let d = data.as_ref().ok_or("buffer store data")?;
             let v = self.vgprs(inst, d, 1)?[0];
             let v = self.s.m.bin(c, Bin::And, v, ones);
@@ -15191,6 +15296,56 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        // Guard read-only ResourceHeap rawBufferLoad on `t255`: non-buffer /
+        // null / Texture2D slots (`0`) return 0 without executing a buffer
+        // load. Heap-indexed CBVs (`SLOT_STRIDE_CBV`) also return 0 here
+        // instead of emitting a separate CBV branch because `heap_buffers`
+        // does not materialize CBV slots (the host slot holds a null CBV).
+        if !typed
+            && !uav
+            && used.is_none()
+            && index.is_none()
+            && !d16
+            && !halves
+            && let Some(stride) = heap_stride
+        {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            let zero = self.s.m.i32(0);
+            let cbv = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
+            let nonzero = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+            let not_cbv = self.s.m.cmp(self.cur, pred::NE, stride, cbv);
+            let is_buffer = self.s.m.bin(self.cur, Bin::And, nonzero, not_cbv);
+            let load_guard = match guard {
+                Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
+                None => is_buffer,
+            };
+            let at = self.begin_guarded(Some(load_guard));
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let mask = self.s.m.i8((1u8 << count) - 1);
+            let align = self.s.m.i32(4);
+            let b = self.cur;
+            let r = self.s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, off, iu, mask, align],
+            );
+            let mut vals = Vec::new();
+            for k in 0..count {
+                let x = self.s.m.extract(b, r, k);
+                let x = self.as_int(x);
+                vals.push((x, zero));
+            }
+            let vals = self.end_guarded(at, &vals);
+            for (k, x) in vals.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -16566,7 +16721,7 @@ mod color_output_tests {
 }
 
 #[cfg(test)]
-mod int_image_load_tests {
+pub(super) mod int_image_load_tests {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -16735,7 +16890,7 @@ mod int_image_load_tests {
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
     /// produced by `emit::bitcode::Module` (unabbreviated LLVM 3.7 records).
-    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    pub(in crate::emit) fn dxil_names(dxil: &[u8]) -> Vec<String> {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)

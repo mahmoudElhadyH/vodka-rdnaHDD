@@ -1,0 +1,86 @@
+name: Windows portable build
+
+on:
+  push:
+    branches: [hydra-streaming-port, hydra-full-port]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.5
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: launcher/pnpm-lock.yaml
+
+      - name: Install launcher dependencies
+        run: pnpm --dir launcher install --frozen-lockfile
+
+      - name: Build VODKA runtime
+        run: cargo build --release --locked -p larp
+
+      - name: Test HDD streaming scheduler
+        run: cargo test --locked -p larp-hle hdd::tests -- --nocapture
+
+      - name: Build MahmoudElhady launcher
+        run: pnpm --dir launcher tauri build --no-bundle
+
+      - name: Assemble portable ZIP
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "MahmoudElhady"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/vodka.exe" (Join-Path $stage "vodka.exe")
+          Copy-Item "launcher/src-tauri/target/release/larp-launcher.exe" (Join-Path $stage "MahmoudElhady.exe")
+          @'
+          MahmoudElhady - Windows x64 portable build
+
+          1. Extract this folder outside the game directory.
+          2. Run MahmoudElhady.exe.
+          3. Select the folder containing game_scarlett_master.exe.
+          4. Let the launcher configure the runtime, then press Play.
+
+          This package contains the launcher and runtime executable. It does not
+          contain game files, proprietary game assets, or optional vendor runtimes.
+          The Hydra HDD port is experimental and has not yet completed in-game
+          validation. Keep a backup of your game settings and saves.
+          '@ | Set-Content -Encoding UTF8 (Join-Path $stage "README.txt")
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath (Join-Path $env:RUNNER_TEMP "MahmoudElhady-windows-x64.zip") -Force
+
+      - name: Upload portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: MahmoudElhady-windows-x64
+          path: ${{ runner.temp }}/MahmoudElhady-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14

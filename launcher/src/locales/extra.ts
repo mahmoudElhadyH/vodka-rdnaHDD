@@ -4,6 +4,8 @@ import type { Language } from '../types'
 export const zhCNExtra: Record<string, string> = {
   'Game Language': '游戏语言',
   'Overrides the in-game text and subtitle language (LARP_GAME_LANGUAGE). Leave on System Default to match Windows.': '覆盖游戏内文本与字幕语言（LARP_GAME_LANGUAGE）。选择“系统默认”以跟随 Windows 区域设置。',
+  'F10 Menu Language': 'F10 菜单语言',
+  'Language of the in-game F10 settings overlay (LARP_OVERLAY_LANG). Auto follows launcher, game, or Windows language.': '游戏内 F10 设置菜单的显示语言（LARP_OVERLAY_LANG）。自动模式将跟随启动器、游戏或 Windows 语言。',
   'System Default': '系统默认',
   'Launcher Language': '启动器语言',
   'Changes the language of the VODKA launcher interface.': '更改 VODKA 启动器界面的显示语言。',
@@ -53,6 +55,8 @@ export const extraLocales: Partial<Record<Language, Record<string, string>>> = {
     'Changes the language of the VODKA launcher interface.': '變更 VODKA 啟動器介面的顯示語言。',
     'Game Language': '遊戲語言',
     'Overrides the in-game text and subtitle language (LARP_GAME_LANGUAGE). Leave on System Default to match Windows.': '覆寫遊戲內文字與字幕語言（LARP_GAME_LANGUAGE）。選擇「系統預設」以跟隨 Windows 地區設定。',
+    'F10 Menu Language': 'F10 選單語言',
+    'Language of the in-game F10 settings overlay (LARP_OVERLAY_LANG). Auto follows launcher, game, or Windows language.': '遊戲內 F10 設定選單的顯示語言（LARP_OVERLAY_LANG）。自動模式會跟隨啟動器、遊戲或 Windows 語言。',
     'System Default': '系統預設',
     'Minimize Launcher While Playing': '遊玩時自動最小化啟動器',
     'Minimizes the launcher window when the game starts and restores it on exit. Also prevents the launcher window from interfering with NVIDIA Instant Replay.': '遊戲啟動時最小化啟動器視窗並在結束時恢復，亦可避免干擾 NVIDIA 即時重播錄影。',

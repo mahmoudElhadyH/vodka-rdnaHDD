@@ -677,8 +677,13 @@ mod sampler {
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
                     let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
+                    // Under AMD's swap chain only the title's own pictures
+                    // are presented by the layer; the swap chain shows the
+                    // generated ones besides (`crate::fsrfg::proxy`).
+                    let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
                     Some(match xess {
                         Some(shown_each) => rate * f64::from(shown_each),
+                        None if amd => rate * f64::from(each + 1),
                         None => rate,
                     })
                 }

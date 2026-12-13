@@ -1,5 +1,50 @@
 # Changelog
 
+## 1.4.0 — RX 9000 hang fix, safe AMD Fast-FP recovery, launcher bindings fix, even pacing, and Chinese F10 menu
+
+- **RX 9000 (RDNA 4) no longer hangs on the first world frame (#76)**: full fast float math (`FAST_FP` `0x1f`, `FAST_MUL_LEGACY`) stays on by default on RX 9070 XT / 9070 / 9060 XT (Navi 48 `0x7550`–`0x755F`, Navi 44 `0x7590`–`0x759F`), fixing the `Gather_Classified_0` (`c7feccae4e01e454`, `0x887A0006`) hang (#65, #56, #60, #61, #67, #70–#73) and dark squares on sky edges (#58). `LARP_AMD_FAST_FP=1` forces full fast math on any AMD card; `LARP_AMD_FAST_FP=0` forces NaN/Inf-safe math on any AMD card, RDNA 4 included.
+- **Safe AMD Fast-FP (`0x19`, no `nnan`/`ninf`) on RX 6000 / RX 7000**: re-enables `FAST_FP` by default (`shader_opt=16127`) to recover the ~8–15% GPU performance lost in v1.3.0–v1.3.3 (1-op `f16` conversions, `med3 -> saturate`, fast trig, `FMad`, `v_rcp_f32`, and `opt.rs` float folds) while stripping LLVM `nnan` (`0x02`) and `ninf` (`0x04`) flags and keeping `FAST_MUL_LEGACY` off so `amdxc64.dll` preserves NaN/Inf guards and avoids black shadow patches (#22, #23, #38).
+- **Launcher: "Select an existing .ini file" on Play (#66, #76)**: if a saved `bindings.ini` path is missing (e.g. after a fresh install over the same folder), default bindings are recreated there or the automatic location is used instead of blocking launch.
+- **Default performance & visual tuning**:
+  - `LARP_EVEN_PACING=1` enabled by default (`LARP_EVEN_PACING=0` disables) for steadier frame pacing.
+  - `LARP_NO_AIM_VIGNETTE=1` (aim and speed vignette off by default; `aim_vignette=on`, `LARP_AIM_VIGNETTE=1`, or `LARP_NO_AIM_VIGNETTE=0` re-enables).
+  - `LARP_COPY_SLAB=1` explicitly configurable (`LARP_COPY_SLAB=0` disables) and on by default.
+  - Unbuffered file I/O remains the default (`LARP_FILES_BUFFERED` off).
+- **Chinese in-game F10 menu & overlay font support**: adds Chinese localization and CJK glyph rendering for the F10 settings panel and launcher language wiring.
+
+## 1.3.3 — RX 9070 XT / RX 7000 `0x887A0006` world-entry GPU hang fixes
+
+- **Exclude 5 device-removing pixel shaders from `kills_go_on` by default on AMD**: `b37565055f2f7d3b` (reproduced in multiple RX 9070 XT `0x887A0006` logs on v1.3.0–v1.3.2), `35dff73759428365`, `43fc2af1f70920f1`, `59b1ba494f18c894`, and `c10e7d95d8266d2a` now exit immediately at discard (`without_live_quads`) instead of keeping killed lanes alive, while all other pixel shaders keep `kills_go_on` so tree canopies stay artifact-free.
+- **AMD non-uniform descriptor joins (`larp-amd` PR #419)**: stops `split_join` from widening scalar descriptors joined after per-lane skips on AMD hosts, keeping handles non-uniform per lane to prevent `amdxc64.dll` compiler crashes and RX 9000 world-entry device removals.
+
+## 1.3.2 — Core ray-tracing, Ultra GI reflection, and 4K indirect lighting fixes (from VODKA v0.7.0)
+
+- **Local ray-traced shadow artifacts**: adds `WaveWide` rules for `CS_RTConstantCostShadowsTileClassificationNormalCones` (`0x2620_6188_6907_2a85`) and `CS_TraceShadowRays_ScreenSpaceOnlyFullRes` (`0xeb9a_057a_81d1_8c42`) plus idle-LDS read guarding, fixing grainy columns and square blocks in local RT shadows.
+- **Ultra GI striped reflections**: widens LDS reflection caches (1,536 → 4,608 bytes) for `CS_TemporalResolve2_Opaque_FrameStatistics` (`71883e40620a567a`) and `TemporalResolve1_Alpha` (`34992f2b65a789a5`) to eliminate 8-pixel dark vertical/horizontal stripes on full-resolution reflections.
+- **Native 4K indirect lighting coverage**: increases indirect dispatch splitting (`SPLIT = 4`) so `FinalGather` covers up to 32,767 full-rate 16×16 tiles (full native 4K).
+- **Ray query `tmin` clamp**: clamps non-positive `tmin` to `+0.0` before validation/trace (`rayquery::clamp_tmin`) so validation and hardware trace agree.
+- **Heap CBV loop-hoist safety**: prevents `opt.rs` from hoisting `cbufferLoadLegacy` on view-heap handles out of slot-type guard branches.
+
+## 1.3.1 — Native AMD FSR Frame Generation Proxy, HUD-less UI capture, and RADV facial animation fix
+
+- **Native AMD FidelityFX Frame Generation Swap Chain Proxy**: ports AMD's native FFX swap chain proxy from `larp-amd` (enabled by default on AMD hosts; `LARP_FSR_FG_PROXY=0` disables) so FSR Frame Generation presents, paces, and composites UI planes and F9 panels through AMD's proxy (#57).
+- **No more HUD/minimap/text ghosting under FSR Frame Generation**: ports HUD-less colour capture (`hudless.rs`) from `larp-amd` and fixes deferred `target_views` lookup during `pending_replay` so FSR FG receives clean scene frames before the title's UI composite (#57).
+- **RADV facial animation on wave64**: fixes facial animation corruption on RADV wave64 (#51 by @lucasreis1).
+
+## 1.3.0 — AMD lighting, ray-tracing, stability and RDNA 2 startup fixes
+
+- **Direct sunlight and shadow blocks on AMD**: rewrites negated conditional branches so AMD's compiler no longer miscompiles the shadow-tile classifier (#34, #38, #47, #48, #49); enables `R32_UINT` classifier tile flags on AMD by default (`LARP_CLASSIFIER_UINT=0` disables; stays off on NVIDIA) to eliminate rectangular shading blocks and white blocks.
+- **Black shadow chunks on AMD**: disables `FAST_FP` and `FAST_MUL_LEGACY` on AMD hosts by default (`LARP_AMD_FAST_FP=1` re-enables) to prevent fast-math NaN/Inf from spreading through indirect lighting (#22, #23, #38).
+- **Ray-tracing updates and reflections/shadows**: keeps `ALLOW_COMPACTION` on in-place TLAS/BLAS updates on AMD as D3D12 requires (#46, #48), and folds repeated branch tests behind "not found" joins (`larp-amd` PR #1026) so AMD's compiler no longer breaks ped/animal RT skinning (`dd24ff46af3ae6ee`, #23).
+- **RX 9070 XT / RX 6800 XT GPU hangs (`0x887A0006`)**: ports `larp-amd` PR #209 to hold freed buffer/view descriptor slots in `slotfree` in release builds until in-flight GPU work finishes, and guards `ResourceHeap` `cbufferLoadLegacy`/`rawBufferLoad` via `t255` (`SLOT_STRIDE_CBV`) so null/texture slots never fault on RDNA (#30, #33, #42, #43, #47).
+- **RDNA 2 startup precompile hang at the last 3 pipelines**: restricts `glass_safe_device` (`cad3ecfdcdcf2a7d`) to RDNA 3 (`0x7440..=0x74FF`), excluding RDNA 2 (`0x73A0..=0x743F`) where `amdxc64.dll` faults during startup precompile (#41, #47).
+
+## 1.2.3 — reflection and ray-tracing fixes
+
+- **Square blocks in car paint and glass reflections**: the two screen-space reflection pre-passes run as the console runs them (from SousaTrashBin/larp).
+- **Ray-traced shadow and occlusion rays** keep their range check consistent with what the GPU traces when it flushes tiny values to zero (larp #4550, via SousaTrashBin/larp).
+- **Shadow draws wait for their shaders** if pipeline compiling is set to skip (`LARP_SHADOW_WAIT=0` turns it off).
+
 ## 1.2.2 — car glass and a streaming crash
 
 - **Car glass no longer black or flickering on RX 6000/7000.** The breakable-glass pass was left out on every AMD card because AMD's compiler crashes on it on RX 9000; it is now made on RDNA 2 and RDNA 3 (tested on an RX 7900 XTX) and left out only on other AMD cards (`LARP_AMD_GLASS_PREPASS=1`/`0` overrides).

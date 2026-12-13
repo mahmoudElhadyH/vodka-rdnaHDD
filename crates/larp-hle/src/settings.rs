@@ -24,6 +24,7 @@
 
 mod file;
 mod menu;
+mod zh;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -505,16 +506,31 @@ pub fn output_size() -> Option<(u32, u32)> {
 }
 
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
-/// file's at the start; kept at default and before the settings are loaded): for
-/// `apps/larp`'s patch before the title runs.
+/// file's at the start; kept at default except `AimVignette` which defaults to off unless
+/// `aim_vignette=on`, `LARP_AIM_VIGNETTE=1`, or `LARP_NO_AIM_VIGNETTE=0`): for `apps/larp`'s
+/// patch before the title runs.
 pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
+    let default_kept = !matches!(effect, ScreenEffect::AimVignette);
+    if matches!(effect, ScreenEffect::AimVignette)
+        && let Ok(v) = std::env::var("LARP_NO_AIM_VIGNETTE")
+    {
+        let v = v.trim();
+        if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") {
+            return true;
+        }
+        if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") {
+            return false;
+        }
+    }
     let guard = state();
-    let Some(s) = guard.as_ref() else { return true };
+    let Some(s) = guard.as_ref() else {
+        return default_kept;
+    };
     s.opts
         .iter()
         .find(|o| o.def.target == Target::ScreenEffect(effect))
         .and_then(Opt::written)
-        .is_none_or(|v| v >= 0.5)
+        .map_or(default_kept, |v| v >= 0.5)
 }
 
 /// The title's settings manager is hooked: its apply always, its update's

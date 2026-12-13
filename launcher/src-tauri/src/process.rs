@@ -243,6 +243,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_STREAMLINE_DIR",
     "LARP_MNK_BINDINGS",
     "LARP_OVERLAY_THEME",
+    "LARP_OVERLAY_LANG",
     "LARP_XESS_FG",
     "LARP_MFG_UNLOCKER",
     "LARP_DLSS_PRESET",
@@ -315,6 +316,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
         .env("LARP_CACHE_DIR", &paths.cache_dir);
+    // Full HDD mode auto-detects spinning disks, keeps SSD installs on the
+    // stock read path, and enables the persistent raw cache only when the
+    // configured cache directory is confirmed to be on an SSD. An inherited
+    // value remains an explicit user override.
+    if std::env::var_os("LARP_DSTORAGE_HDD").is_none() {
+        child.env("LARP_DSTORAGE_HDD", "full");
+    }
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
         if !paths.shader_replace.is_dir() {
             anyhow::bail!(
@@ -337,7 +345,36 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         return Ok(child);
     }
 
-    config::validate_path("bindings", &paths.bindings)?;
+    // A bindings.ini path kept in the config whose file is gone (a fresh install over the same
+    // folder, or the file deleted) gets the default bindings written back, or else the
+    // automatic location below, rather than refusing to start (#66). A path that names an
+    // existing file of another kind is still refused.
+    let configured_bindings = if paths.bindings.as_os_str().is_empty() {
+        None
+    } else {
+        let is_ini = paths
+            .bindings
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ini"));
+        if is_ini && !paths.bindings.exists() {
+            match crate::bindings::save(&paths.bindings, crate::bindings::Bindings::default()) {
+                Ok(_) => eprintln!(
+                    "bindings.ini was missing at {}: wrote the default bindings there",
+                    paths.bindings.display()
+                ),
+                Err(error) => eprintln!(
+                    "bindings.ini was missing at {} and could not be written ({error:#}): using the automatic location",
+                    paths.bindings.display()
+                ),
+            }
+        }
+        if paths.bindings.exists() {
+            config::validate_path("bindings", &paths.bindings)?;
+            Some(paths.bindings.clone())
+        } else {
+            None
+        }
+    };
     let data = config::data_dir(&paths.data_dir)?;
     child.env("LARP_DATA_DIR", data);
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
@@ -361,8 +398,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(ref dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
-    let bindings_file = if !paths.bindings.as_os_str().is_empty() {
-        Some(paths.bindings.clone())
+    let bindings_file = if let Some(configured) = configured_bindings {
+        Some(configured)
     } else {
         let candidate = paths.game_dir.join("bindings.ini");
         if candidate.is_file() {
@@ -384,6 +421,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_MNK_BINDINGS", bindings);
     }
     child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
+    if !config.launch.overlay_language.is_empty() && config.launch.overlay_language != "auto" {
+        child.env("LARP_OVERLAY_LANG", &config.launch.overlay_language);
+    } else if config.language.len() >= 2 && config.language[..2].eq_ignore_ascii_case("zh") {
+        child.env("LARP_OVERLAY_LANG", &config.language);
+    }
 
     let launch = &config.launch;
     let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
@@ -638,6 +680,7 @@ impl Runner {
             settings::save(&config.paths.data_dir, &changes)?;
         }
         let safe_marker = base.join(SAFE_START_MARKER);
+        let recompile_marker = base.join(UPDATE_RECOMPILE_MARKER);
         let safe_start = kind == Kind::Play && safe_marker.is_file();
         if safe_start {
             apply_safe_start(&mut first);
@@ -677,17 +720,22 @@ impl Runner {
             if safe_start {
                 output.note("Safe start: the last Play ended with a GPU device reset, so this start runs once with frame generation and Anti-Lag off. Your settings are unchanged: the next start after a clean exit uses them again.");
             }
-            let result = runner.run(first, &config, &root, &mut output);
+            let result = runner.run(first, &config, &root, &recompile_marker, &mut output);
             let mut safe_next = false;
-            if kind == Kind::Play && !runner.active.lock().unwrap().cancelled {
+            if !runner.active.lock().unwrap().cancelled {
                 if let Ok(report) = &result {
-                    if report.exit.success() {
-                        if safe_start {
-                            let _ = fs::remove_file(&safe_marker);
-                            output.note("Safe start: clean exit; the next start uses your settings again");
+                    if kind == Kind::Shaders && report.exit.success() && recompile_marker.is_file() {
+                        let _ = fs::remove_file(&recompile_marker);
+                    }
+                    if kind == Kind::Play {
+                        if report.exit.success() {
+                            if safe_start {
+                                let _ = fs::remove_file(&safe_marker);
+                                output.note("Safe start: clean exit; the next start uses your settings again");
+                            }
+                        } else if report.panic.is_none() && device_lost(report.exit.code()) {
+                            safe_next = fs::write(&safe_marker, b"gpu device reset\n").is_ok();
                         }
-                    } else if report.panic.is_none() && device_lost(report.exit.code()) {
-                        safe_next = fs::write(&safe_marker, b"gpu device reset\n").is_ok();
                     }
                 }
             }
@@ -745,6 +793,7 @@ impl Runner {
         mut first: Command,
         config: &Config,
         root: &Path,
+        recompile_marker: &Path,
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
@@ -752,8 +801,15 @@ impl Runner {
             Kind::Play => {
                 warn_foreign_shaders(config, root, output);
                 ensure_nvprofile(&config.paths.larp_exe, root, output);
-                if first_start_prepare(root, &config.paths.cache_dir) {
-                    self.prepare_first_start(config, root, output)?;
+                let update_recompile = recompile_marker.is_file();
+                if update_recompile || first_start_prepare(root, &config.paths.cache_dir) {
+                    self.prepare_before_play(
+                        config,
+                        root,
+                        recompile_marker,
+                        update_recompile,
+                        output,
+                    )?;
                 }
             }
             Kind::Shaders => {
@@ -800,15 +856,29 @@ impl Runner {
         Ok(report)
     }
 
-    /// The first Play with a release's list of pipelines and no cache that
-    /// took it: Prepare Shaders runs first, so the game's own shaders for
-    /// the listed pipelines are read from the game files and the world's
-    /// pipelines are made while the menu shows. A failed preparation only
-    /// leaves the start slower; a cancel stops the Play.
-    fn prepare_first_start(&self, config: &Config, root: &Path, output: &mut Output) -> Result<()> {
-        output.note("First start: preparing shaders from your game files (once; later starts skip this)");
-        output.status.kind = Kind::Shaders;
-        output.message("First start: preparing shaders");
+    /// Prepares shaders and pipelines before Play: either on a fresh install /
+    /// newly shipped pipeline list, or when forced after a launcher update
+    /// (`update_recompile`). After an update, preparation must succeed before
+    /// launching the game so stale shaders/pipelines are never used; on a normal
+    /// first start, a failed preparation only leaves the start slower. A cancel
+    /// always stops Play.
+    fn prepare_before_play(
+        &self,
+        config: &Config,
+        root: &Path,
+        recompile_marker: &Path,
+        update_recompile: bool,
+        output: &mut Output,
+    ) -> Result<()> {
+        if update_recompile {
+            output.note("Update installed: recompiling shaders and pipelines before play");
+            output.status.kind = Kind::Shaders;
+            output.message("Update installed: recompiling shaders and pipelines");
+        } else {
+            output.note("First start: preparing shaders from your game files (once; later starts skip this)");
+            output.status.kind = Kind::Shaders;
+            output.message("First start: preparing shaders");
+        }
         let mut prepare = prepare_command(config, root, Kind::Shaders)?;
         prepare
             .arg("prepare-shaders")
@@ -820,7 +890,25 @@ impl Runner {
         output.status.total = None;
         ensure!(!self.active.lock().unwrap().cancelled, "Operation canceled");
         match report {
-            Ok(report) if report.exit.success() => output.note("First start: shaders prepared"),
+            Ok(report) if report.exit.success() => {
+                if update_recompile {
+                    let _ = fs::remove_file(recompile_marker);
+                    output.note("Update installed: shaders and pipelines recompiled");
+                } else {
+                    output.note("First start: shaders prepared");
+                }
+            }
+            Ok(report) if update_recompile => {
+                let reason = diagnose_exit(Kind::Shaders, &report, root, &config.paths.data_dir);
+                anyhow::bail!(
+                    "Shader and pipeline recompilation after update failed: {reason}"
+                );
+            }
+            Err(error) if update_recompile => {
+                anyhow::bail!(
+                    "Shader and pipeline recompilation after update failed ({error:#}). Click Play or Prepare Shaders again to retry."
+                );
+            }
             Ok(_) => output.note("First start: shader preparation failed; the game compiles its pipelines itself"),
             Err(error) => output.note(format!(
                 "First start: shader preparation failed ({error:#}); the game compiles its pipelines itself"
@@ -959,6 +1047,71 @@ fn first_start_prepare(root: &Path, cache_dir: &Path) -> bool {
 /// reset, so the next Play is a safe start ([`apply_safe_start`]). Removed by
 /// the next clean exit; the saved settings are never changed.
 const SAFE_START_MARKER: &str = "logs/safe-next-start";
+
+/// Written after the launcher pulls an update (or detects a version change on
+/// startup), so the next Play forces `prepare-shaders --pipelines` to finish
+/// before starting the game. Removed once shader preparation succeeds.
+pub const UPDATE_RECOMPILE_MARKER: &str = "logs/recompile-after-update";
+
+/// Tracks the last launcher version whose shader/pipeline cache was initialized,
+/// so upgrades from older launchers (or manual zip updates) also clear stale
+/// caches and force recompilation once.
+const LAST_VERSION_MARKER: &str = "logs/last-launcher-version";
+
+/// Deletes only the translated shader and compiled pipeline caches under
+/// `cache_dir`, preserving DirectStorage (`dstorage/`) and relocated game
+/// image (`images/`) caches.
+pub fn clear_shader_and_pipeline_cache(cache_dir: &Path) {
+    if cache_dir.as_os_str().is_empty() {
+        return;
+    }
+    for sub in ["shaders", "pipelines"] {
+        let dir = cache_dir.join(sub);
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Clears cached shaders and compiled pipelines and marks that the next Play
+/// must recompile them before launching the game.
+pub fn mark_recompile_after_update(base: &Path, cache_dir: &Path, version: &str) {
+    clear_shader_and_pipeline_cache(cache_dir);
+    let _ = fs::create_dir_all(base.join("logs"));
+    let _ = fs::write(base.join(UPDATE_RECOMPILE_MARKER), format!("{version}\n"));
+    let _ = fs::write(base.join(LAST_VERSION_MARKER), format!("{version}\n"));
+}
+
+/// Checks whether the launcher version changed since the last run. If so (or if
+/// upgrading from an older launcher with an existing shader/pipeline cache),
+/// clears stale shader/pipeline caches once and marks the next Play to force
+/// recompilation. Returns `true` if a recompile was triggered.
+pub fn check_version_change(base: &Path, cache_dir: &Path, current_version: &str) -> bool {
+    let version_path = base.join(LAST_VERSION_MARKER);
+    let recorded = fs::read_to_string(&version_path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    match recorded.as_deref() {
+        Some(prev) if prev == current_version => false,
+        Some(_) => {
+            mark_recompile_after_update(base, cache_dir, current_version);
+            true
+        }
+        None => {
+            let has_existing_cache = !cache_dir.as_os_str().is_empty()
+                && (cache_dir.join("shaders").exists() || cache_dir.join("pipelines").exists());
+            if has_existing_cache {
+                mark_recompile_after_update(base, cache_dir, current_version);
+                true
+            } else {
+                let _ = fs::create_dir_all(base.join("logs"));
+                let _ = fs::write(&version_path, format!("{current_version}\n"));
+                false
+            }
+        }
+    }
+}
 
 /// DXGI_ERROR_DEVICE_REMOVED (0x887A0005), DEVICE_HUNG (0x887A0006) and
 /// DRIVER_INTERNAL_ERROR (0x887A0020): the exits a safe start answers.
@@ -1395,5 +1548,69 @@ mod tests {
         // (a managed key matches whatever case the variable was set in)
         assert!(is_managed_larp_env("LARP_RESOLUTION"));
         assert!(is_managed_larp_env("LARP_CACHE_DIR"));
+    }
+
+    #[test]
+    fn update_recompile_clears_only_shader_and_pipeline_caches() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base");
+        let cache = temp.path().join("cache");
+        for sub in ["shaders", "pipelines", "dstorage", "images"] {
+            let dir = cache.join(sub);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("file.bin"), b"data").unwrap();
+        }
+
+        mark_recompile_after_update(&base, &cache, "1.3.4");
+
+        assert!(!cache.join("shaders").exists(), "shaders cache must be cleared");
+        assert!(!cache.join("pipelines").exists(), "pipelines cache must be cleared");
+        assert!(cache.join("dstorage").join("file.bin").is_file(), "dstorage cache must be kept");
+        assert!(cache.join("images").join("file.bin").is_file(), "images cache must be kept");
+        assert!(base.join(UPDATE_RECOMPILE_MARKER).is_file());
+        assert_eq!(
+            fs::read_to_string(base.join(LAST_VERSION_MARKER)).unwrap().trim(),
+            "1.3.4"
+        );
+    }
+
+    #[test]
+    fn version_change_triggers_recompile_once_and_preserves_partial_progress() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base");
+        let cache = temp.path().join("cache");
+
+        // Fresh install without existing cache: records version without forcing update recompile.
+        assert!(!check_version_change(&base, &cache, "1.3.4"));
+        assert!(!base.join(UPDATE_RECOMPILE_MARKER).exists());
+
+        // Simulate compiled shaders & pipelines on 1.3.4.
+        fs::create_dir_all(cache.join("shaders")).unwrap();
+        fs::create_dir_all(cache.join("pipelines")).unwrap();
+        fs::write(cache.join("shaders").join("a.bin"), b"old").unwrap();
+
+        // Same version restart: does not clear or force recompile.
+        assert!(!check_version_change(&base, &cache, "1.3.4"));
+        assert!(cache.join("shaders").join("a.bin").is_file());
+
+        // New version 1.3.5: clears cache and sets marker.
+        assert!(check_version_change(&base, &cache, "1.3.5"));
+        assert!(!cache.join("shaders").exists());
+        assert!(!cache.join("pipelines").exists());
+        assert!(base.join(UPDATE_RECOMPILE_MARKER).is_file());
+
+        // Partial progress on 1.3.5 before recompile finishes: restarting 1.3.5 keeps it.
+        fs::create_dir_all(cache.join("shaders")).unwrap();
+        fs::write(cache.join("shaders").join("partial.bin"), b"new").unwrap();
+        assert!(!check_version_change(&base, &cache, "1.3.5"));
+        assert!(cache.join("shaders").join("partial.bin").is_file());
+        assert!(base.join(UPDATE_RECOMPILE_MARKER).is_file());
+
+        // Upgrade from older pre-marker launcher (no LAST_VERSION_MARKER, but cache exists).
+        let _ = fs::remove_file(base.join(LAST_VERSION_MARKER));
+        let _ = fs::remove_file(base.join(UPDATE_RECOMPILE_MARKER));
+        assert!(check_version_change(&base, &cache, "1.3.5"));
+        assert!(!cache.join("shaders").exists());
+        assert!(base.join(UPDATE_RECOMPILE_MARKER).is_file());
     }
 }

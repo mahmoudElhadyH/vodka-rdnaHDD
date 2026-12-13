@@ -58,6 +58,7 @@ pub struct LaunchOptions {
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
     pub game_language: String,
+    pub overlay_language: String,
     pub ultrawide: bool,
     pub allow_tearing: bool,
     pub vsync: bool,
@@ -93,6 +94,7 @@ impl Default for LaunchOptions {
             hide_pipeline_banner: false,
             auto_minimize: true,
             game_language: "auto".into(),
+            overlay_language: "auto".into(),
             ultrawide: false,
             allow_tearing: true,
             vsync: false,
@@ -137,6 +139,8 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
     "auto", "en-US", "fr-FR", "de-DE", "it-IT", "es-ES", "es-MX", "pt-BR", "pt-PT", "ru-RU",
     "pl-PL", "ko-KR", "zh-CN", "zh-TW",
 ];
+
+pub const SUPPORTED_OVERLAY_LANGUAGES: &[&str] = &["auto", "en", "zh-CN"];
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -248,6 +252,10 @@ impl Config {
                     config.launch.game_language = "auto".into();
                     dirty = true;
                 }
+                if !SUPPORTED_OVERLAY_LANGUAGES.contains(&config.launch.overlay_language.as_str()) {
+                    config.launch.overlay_language = "auto".into();
+                    dirty = true;
+                }
                 if dirty {
                     let _ = config.save(base);
                 }
@@ -322,6 +330,10 @@ impl Config {
         ensure!(
             SUPPORTED_GAME_LANGUAGES.contains(&options.game_language.as_str()),
             "Choose a supported game language"
+        );
+        ensure!(
+            SUPPORTED_OVERLAY_LANGUAGES.contains(&options.overlay_language.as_str()),
+            "Choose a supported F10 menu language"
         );
         ensure!(
             options.mip_bias.is_none_or(f32::is_finite),

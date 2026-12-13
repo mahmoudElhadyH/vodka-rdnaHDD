@@ -938,4 +938,13 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Play finished": "游戏已结束",
   "Prepare Shaders finished": "着色器准备完成",
   "NVIDIA Shader Profile finished": "NVIDIA 着色器配置已完成",
+  "Default (GTA VI Standard)": "默认预设 (匹配游戏默认方案)",
+  "Classic (GTA V Style)": "经典预设 (GTA V / Classic 方案)",
+  "Applied Default (GTA VI Standard) preset": "已应用默认预设 (匹配 GTA VI 游戏默认方案)",
+  "Applied Classic preset": "已应用经典预设 (Classic)",
+  "Jump / Confirm": "跳跃 / 确认",
+  "Crouch / Cancel": "蹲伏 / 取消",
+  "Reload / Melee": "换弹 / 近战",
+  "Sprint / Horn / Gear": "冲刺 / 喇叭 / 起落架",
+  "Camera / Map": "视角 / 地图",
 }

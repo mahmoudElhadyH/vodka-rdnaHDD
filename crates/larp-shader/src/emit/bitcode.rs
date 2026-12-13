@@ -1397,6 +1397,10 @@ impl Module {
                         // entire `SV_Position` / `SV_Depth*` / clip / cull backward cone,
                         // `isSpecialFloat` / `ord` / `uno` inputs, and `fsub -0.0, x`
                         // sign-bit negations strictly IEEE-exact.
+                        // On AMD hosts (`amd_strict_fp()`), strip `nnan` (0x02) and
+                        // `ninf` (0x04) (`0x19` = `UnsafeAlgebra | nsz | arcp`) so
+                        // `amdxc64.dll` keeps NaN/Inf guards intact and does not spread
+                        // black shadow patches through indirect lighting.
                         let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
                         if self.fast_fp
                             && !strict_fp[i as usize]
@@ -1404,7 +1408,8 @@ impl Module {
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                         {
-                            w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1f]);
+                            let fmf = if super::amd_strict_fp() { 0x19u64 } else { 0x1fu64 };
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, fmf]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), *op as u64]);
                         }

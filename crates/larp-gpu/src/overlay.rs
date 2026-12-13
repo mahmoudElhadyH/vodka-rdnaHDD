@@ -21,6 +21,16 @@ pub mod perf;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// Number of overlay grid columns occupied by `c` (2 for CJK/fullwidth, 1 for ASCII).
+pub fn char_width(c: char) -> usize {
+    font::char_columns(c)
+}
+
+/// Display width of `text` in overlay grid columns.
+pub fn display_width(text: &str) -> usize {
+    font::display_width(text)
+}
+
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -594,31 +604,37 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
     }
     for (column, top, big, text, colour) in texts {
-        for (i, c) in text.chars().enumerate() {
-            let column = column + i as u32 * big;
-            if column + big > u32::from(panel.columns) {
+        let mut col = column;
+        for c in text.chars() {
+            let cw = font::char_columns(c) as u32;
+            let step = cw * big;
+            if col + step > u32::from(panel.columns) {
                 break;
             }
-            if c == ' ' {
+            if c == ' ' || c == '\u{3000}' {
+                col += step;
                 continue;
             }
             let glyph = font::glyph(c);
-            let left = look.margin + column * CELL_W + big;
+            let left = look.margin + col * CELL_W + big;
             // The picture's pixels for one of the glyph's.
             let k = look.scale * big as f32;
             let (x0, y0) = (px(left), px(top));
-            let x1 = px(left + glyph[0].len() as u32 * big).min(width);
-            let y1 = px(top + GLYPH_H * big).min(height);
+            let x1 = px(left + glyph.width as u32 * big).min(width);
+            let y1 = px(top + glyph.height as u32 * big).min(height);
             for y in y0..y1 {
                 let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
                 for x in x0..x1 {
                     let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
                     let mut cover = 0.0f32;
-                    for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                    for gy in (v0 as usize)..glyph.height.min(v1.ceil() as usize) {
                         let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                        for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                            if glyph[gy][gx] {
-                                cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                        for gx in (u0 as usize)..glyph.width.min(u1.ceil() as usize) {
+                            let a = glyph.at(gx, gy);
+                            if a > 0 {
+                                cover += (f32::from(a) / 255.0)
+                                    * tall
+                                    * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
                             }
                         }
                     }
@@ -632,6 +648,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     }
                 }
             }
+            col += step;
         }
     }
     Picture {
@@ -742,7 +759,7 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
     Some((number, raster(&panel, look), look))
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{PreparedPanels, prepare, record};
 use copy::{CornerOutput, Prepared, prepare_corner};
 
 /// The copy of the drawn panel into the back buffer (D3D12).
@@ -807,7 +824,7 @@ mod copy {
         (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
     }
 
-    fn prepare(
+    fn prepare_upload(
         host: &crate::host::Host,
         picture: &Picture,
         format: DXGI_FORMAT,
@@ -836,46 +853,80 @@ mod copy {
         let host = crate::host::host()?;
         let look = corner_look(panel, width, height)?;
         let picture = raster(panel, look);
-        prepare(host, &picture, format, texel(format)?, look.px(CORNER_INSET))
+        prepare_upload(host, &picture, format, texel(format)?, look.px(CORNER_INSET))
     }
 
-    /// Records into `list` the copies of the panels shown into `back` (in
-    /// the copy-destination state, `width` x `height` of `format`), drawing
-    /// a panel first if it changed. Returns the buffers copied from, which
-    /// the caller keeps until the list has run; `None` if nothing was
-    /// recorded.
-    pub(crate) fn record(
+    #[derive(Clone)]
+    struct PanelCopy {
+        buffer: ID3D12Resource,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        offset: [u32; 2],
+    }
+
+    /// Panels for one output, with their immutable upload buffers kept alive.
+    #[derive(Clone)]
+    pub(crate) struct PreparedPanels(Vec<PanelCopy>);
+
+    impl PartialEq for PreparedPanels {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.len() == other.0.len()
+                && self.0.iter().zip(&other.0).all(|(a, b)| a.buffer == b.buffer && a.offset == b.offset)
+        }
+    }
+
+    impl PreparedPanels {
+        /// Records the copies into the output in copy-destination state.
+        /// Keep this snapshot until the list has run.
+        pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource) {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(back) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            for panel in &self.0 {
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: as above.
+                    pResource: unsafe { std::mem::transmute_copy(&panel.buffer) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: panel.footprint },
+                };
+                let [x, y] = panel.offset;
+                // SAFETY: an open list and a copy destination matching the prepared output.
+                unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
+            }
+        }
+    }
+
+    /// Prepares the shown panels for an output without recording copies yet.
+    /// Used by AMD's frame-generation swap chain so both real and interpolated
+    /// frames composite the same overlay snapshot.
+    pub(crate) fn prepare(
         host: &crate::host::Host,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
-    ) -> Option<Vec<ID3D12Resource>> {
+    ) -> Option<PreparedPanels> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
+        let panels: Vec<PanelCopy> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|&place| prepare_panel_copy(host, format, texel, width, height, place))
             .collect();
-        (!buffers.is_empty()).then_some(buffers)
+        (!panels.is_empty()).then_some(PreparedPanels(panels))
     }
 
-    /// [`record`] for the panel at `place`.
-    #[allow(clippy::too_many_arguments)]
-    fn record_one(
+    fn prepare_panel_copy(
         host: &crate::host::Host,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
         format: DXGI_FORMAT,
         texel: Texel,
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<PanelCopy> {
         if place == Place::Corner && perf::off_present() {
             let ready = perf::drawn((width, height, format))?;
-            return record_prepared(list, back, width, height, place, &ready);
+            return panel_copy_from(width, height, place, &ready);
         }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0);
@@ -892,48 +943,43 @@ mod copy {
         };
         if let Some((number, picture, look)) = picture(place, d.number, look_of) {
             let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
-            d.panel = Some(prepare(host, &picture, format, texel, inset)?);
+            d.panel = Some(prepare_upload(host, &picture, format, texel, inset)?);
             d.number = number;
         }
-        record_prepared(list, back, width, height, place, d.panel.as_ref()?)
+        panel_copy_from(width, height, place, d.panel.as_ref()?)
     }
 
-    fn record_prepared(
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
-        width: u32,
-        height: u32,
-        place: Place,
-        panel: &Prepared,
-    ) -> Option<ID3D12Resource> {
+    fn panel_copy_from(width: u32, height: u32, place: Place, panel: &Prepared) -> Option<PanelCopy> {
         let Prepared { buffer, footprint, inset } = panel;
         let inset = *inset;
         let f = footprint.Footprint;
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+        let offset = match place {
+            Place::Middle => [(width - f.Width) / 2, (height - f.Height) / 2],
+            Place::Corner => [inset, inset],
+            Place::Top => [(width - f.Width) / 2, inset],
         };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(buffer) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
-        };
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(back) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        // SAFETY: an open list; the back buffer is a copy destination and
-        // holds the footprint at (x, y); the caller keeps the buffer until
-        // the list has run.
-        unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some(PanelCopy { buffer: buffer.clone(), footprint: *footprint, offset })
+    }
+
+    /// Records into `list` the copies of the panels shown into `back` (in
+    /// the copy-destination state, `width` x `height` of `format`), drawing
+    /// a panel first if it changed. Returns the buffers copied from, which
+    /// the caller keeps until the list has run; `None` if nothing was
+    /// recorded.
+    pub(crate) fn record(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<ID3D12Resource>> {
+        let panels = prepare(host, format, width, height)?;
+        panels.record(list, back);
+        Some(panels.0.into_iter().map(|p| p.buffer).collect())
     }
 }
 

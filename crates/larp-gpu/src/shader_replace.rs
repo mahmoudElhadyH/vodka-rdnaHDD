@@ -203,6 +203,12 @@ struct Interface {
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
+    // CS_FormulaOperation embeds the portable heap's null and constant-buffer slots.
+    if hash == "0aa7934094794dbf" && stage == "compute"
+        && !matches!(larp_shader::emit::view_heap_limit(), 0 | 999_999)
+    {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     files().get(&(ReplacementHash::parse(hash)?, stage))
 }

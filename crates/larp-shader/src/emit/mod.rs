@@ -101,6 +101,8 @@ mod bitcode;
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
 #[cfg(test)]
 mod widen_tests;
+#[cfg(test)]
+mod partial_wave_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -130,11 +132,11 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
-pub use lower::{host_is_rdna2, set_host_rdna2};
+pub use lower::{host_is_rdna2, host_is_rdna4, set_host_rdna2, set_host_rdna4};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -225,9 +227,55 @@ pub(crate) const FAST_FP: u32 = 512;
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
+///
+/// On an AMD host with `LARP_SHADER_OPT` unset, `FAST_MUL_LEGACY` is left out and `FAST_FP`
+/// emits safe fast-math flags (`0x19`: `UnsafeAlgebra | nsz | arcp`, without `nnan`/`ninf`)
+/// ([`amd_strict_fp`]): it is read at each call, after the host device says its vendor, so the
+/// cache key and the translation agree.
 pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    static PASSES: std::sync::OnceLock<(u32, bool)> = std::sync::OnceLock::new();
+    let (passes, asked) = *PASSES.get_or_init(|| {
+        let value = std::env::var("LARP_SHADER_OPT").ok();
+        let asked = value.as_deref().is_some_and(|v| !v.trim().is_empty());
+        (parse_shader_opt(value.as_deref()), asked)
+    });
+    if !asked && amd_strict_fp() {
+        passes & !FAST_MUL_LEGACY
+    } else {
+        passes
+    }
+}
+
+/// Whether an AMD host uses NaN/Inf-safe fast float math (`FAST_FP` with `0x19` instead of
+/// `0x1f`, and `FAST_MUL_LEGACY` off): with `nnan`/`ninf` (`0x02 | 0x04`) and `FAST_MUL_LEGACY`,
+/// lighting programs came out as solid black patches in shaded areas on RX 6000 and RX 7000
+/// cards (issues #22, #23, #38), where NaN/Inf spreads through indirect light.
+///
+/// RX 9000 cards (RDNA 4) keep full fast float math (`0x1f` + `FAST_MUL_LEGACY`) by default:
+/// there the strict form hangs the device on the first world frame in `Gather_Classified_0`
+/// (`c7feccae4e01e454`, #65) and leaves dark squares on edges against the sky (#58), and
+/// v1.2.3's fast form ran clean. `LARP_AMD_FAST_FP=1` keeps full fast math on any AMD card,
+/// `=0` forces NaN/Inf-safe math on any, RDNA 4 included.
+pub fn amd_strict_fp() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| read_amd_fast_fp(std::env::var("LARP_AMD_FAST_FP").ok().as_deref()));
+    strict_fp_for(lower::host_is_amd(), lower::host_is_rdna4(), asked)
+}
+
+/// `LARP_AMD_FAST_FP` as read: `Some(true)` for `1`, `Some(false)` for `0`, `None` unset or
+/// anything else (the host's default).
+fn read_amd_fast_fp(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// [`amd_strict_fp`] of a host (`is_amd`, `rdna4`: an RX 9000 card) and `LARP_AMD_FAST_FP`
+/// as read (`keep_fast`): strict on AMD cards but RDNA 4 unless the switch says.
+fn strict_fp_for(is_amd: bool, rdna4: bool, keep_fast: Option<bool>) -> bool {
+    is_amd && !keep_fast.unwrap_or(rdna4)
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
@@ -624,12 +672,24 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
     (asked, unread)
 }
 
+/// Pixel programs known to cause `0x887A0006` device removals on AMD Windows drivers
+/// (`amdxc64.dll`) unless killed lanes exit immediately (`without_live_quads`):
+/// `larp` #353, `larp-amd` #119, #476, #479, #493, #526, and RX 9070 XT reports on
+/// `vodka-rdna` v1.3.0–v1.3.2 (`b37565055f2f7d3b` in list 28).
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
 impl KillsGoOn {
     /// Whether the pixel program `hash` has every lane go on past its kills, where `default`
     /// is what unset says ([`kills_go_on_default`]).
     fn takes(&self, default: bool, hash: u64) -> bool {
         match self {
-            KillsGoOn::ByHost => default,
+            KillsGoOn::ByHost => default && AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_err(),
             KillsGoOn::None => false,
             KillsGoOn::All => true,
             KillsGoOn::Named(named) => named.binary_search(&hash).is_ok(),
@@ -688,6 +748,13 @@ fn kills_go_on_default_for(is_amd: bool, rdna2: bool) -> bool {
 /// Raphael, Mendocino) are not counted.
 pub fn rdna2_device(device: u32) -> bool {
     matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+}
+
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 4 card (RX 9000,
+/// discrete): Navi 48 (RX 9070 XT, 9070, 9070 GRE: `0x7550`-`0x755F`) and Navi 44 (RX 9060 XT,
+/// 9060: `0x7590`-`0x759F`), as Linux's `amdgpu` lists them.
+pub fn rdna4_device(device: u32) -> bool {
+    matches!(device, 0x7550..=0x755F | 0x7590..=0x759F)
 }
 
 /// The entries of `LARP_KILLS_GO_ON` that were not read (no program hash, no word for every
@@ -1656,11 +1723,15 @@ mod kills_go_on_tests {
     /// run with them is translated as before the form. A list takes the programs it names.
     #[test]
     fn kills_go_on_is_an_amd_hosts_default_and_zero_turns_it_off() {
+        const SAFE: u64 = 0x1111_2222_3333_4444;
         for unset in [None, Some(""), Some("  ")] {
             let (asked, unread) = read_kills_go_on(unset);
             assert_eq!(asked, KillsGoOn::ByHost, "{unset:?}");
             assert!(unread.is_empty(), "{unset:?}");
-            assert!(kills_go_on_takes(&asked, true, true, A) && kills_go_on_takes(&asked, true, true, B), "{unset:?}");
+            assert!(kills_go_on_takes(&asked, true, true, SAFE), "{unset:?}");
+            for &unsafe_hash in &super::AMD_UNSAFE_KILLS_GO_ON {
+                assert!(!kills_go_on_takes(&asked, true, true, unsafe_hash), "{unset:?} {unsafe_hash:016x}");
+            }
             assert_eq!(asked.key(true).as_deref(), Some("all"), "{unset:?}");
         }
         for off in ["0", "off", " NONE ", "false", "no"] {
@@ -1736,9 +1807,11 @@ mod kills_go_on_tests {
     /// `all` included, so the translations of that host are the ones it has without the form.
     #[test]
     fn kills_go_on_takes_programs_on_an_amd_host_only() {
+        const SAFE: u64 = 0x1111_2222_3333_4444;
         for value in [None, Some("all"), Some("1"), Some("c10e7d95d8266d2a"), Some("all,c10e7d95d8266d2a")] {
             let (asked, _) = read_kills_go_on(value);
-            assert!(kills_go_on_takes(&asked, true, true, A), "{value:?}");
+            let target = if value == Some("c10e7d95d8266d2a") { A } else { SAFE };
+            assert!(kills_go_on_takes(&asked, true, true, target), "{value:?}");
             for default in [false, true] {
                 assert!(
                     !kills_go_on_takes(&asked, false, default, A) && !kills_go_on_takes(&asked, false, default, B),
@@ -1753,11 +1826,12 @@ mod kills_go_on_tests {
     /// the log: the mistake is not passed over in silence.
     #[test]
     fn kills_go_on_names_the_entries_it_did_not_read() {
+        const SAFE: u64 = 0x1111_2222_3333_4444;
         for (value, entry) in [("of", "of"), ("c10e7d95d8266d2a, XYZ", "XYZ"), ("c10e7d95", "c10e7d95")] {
             let (asked, unread) = read_kills_go_on(Some(value));
             assert_eq!(asked, KillsGoOn::ByHost, "{value:?}");
             assert_eq!(unread, [entry], "{value:?}");
-            assert!(kills_go_on_takes(&asked, true, true, A) && !kills_go_on_takes(&asked, false, true, A), "{value:?}");
+            assert!(kills_go_on_takes(&asked, true, true, SAFE) && !kills_go_on_takes(&asked, false, true, SAFE), "{value:?}");
         }
         let (asked, unread) = read_kills_go_on(Some("all,Junk"));
         assert_eq!(asked, KillsGoOn::All);
@@ -1777,5 +1851,36 @@ mod kills_go_on_tests {
         for other in [0x731F, 0x744C, 0x747E, 0x7480, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
             assert!(!rdna2_device(other), "{other:#06x}");
         }
+    }
+
+    /// RX 9000 cards by their device ids, and the cards beside them that are not.
+    #[test]
+    fn rdna4_cards_are_told_by_device_id() {
+        // RX 9070 XT / 9070 (Navi 48), RX 9060 XT (Navi 44); the ends of the ranges.
+        for rdna4 in [0x7550, 0x7551, 0x7590, 0x755F, 0x759F] {
+            assert!(super::rdna4_device(rdna4), "{rdna4:#06x}");
+        }
+        // RX 6800 XT, 6600 (RDNA 2), 7900 XTX, 7600 (RDNA 3), Raphael's graphics; the ids
+        // just outside the ranges.
+        for other in [0x73BF, 0x73FF, 0x744C, 0x7480, 0x164E, 0x754F, 0x7560, 0x758F, 0x75A0] {
+            assert!(!super::rdna4_device(other), "{other:#06x}");
+        }
+    }
+
+    /// Strict float math is the AMD default but on RDNA 4, and `LARP_AMD_FAST_FP` overrides
+    /// either way; other vendors never take it.
+    #[test]
+    fn strict_fp_is_off_by_default_on_rdna4_only() {
+        use super::{read_amd_fast_fp, strict_fp_for};
+        assert!(strict_fp_for(true, false, None));
+        assert!(!strict_fp_for(true, true, None));
+        assert!(!strict_fp_for(true, false, Some(true)));
+        assert!(strict_fp_for(true, true, Some(false)));
+        assert!(!strict_fp_for(false, false, Some(false)));
+        assert!(!strict_fp_for(false, true, None));
+        assert_eq!(read_amd_fast_fp(Some(" 1 ")), Some(true));
+        assert_eq!(read_amd_fast_fp(Some("0")), Some(false));
+        assert_eq!(read_amd_fast_fp(Some("yes")), None);
+        assert_eq!(read_amd_fast_fp(None), None);
     }
 }

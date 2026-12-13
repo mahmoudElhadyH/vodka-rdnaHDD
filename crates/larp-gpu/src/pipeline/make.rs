@@ -487,6 +487,9 @@ impl Pending {
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            // The title's shadows: a far cascade is drawn once and kept, so a skipped caster
+            // stays missing (SousaTrashBin/larp 908203b, `LARP_SHADOW_WAIT`).
+            || (self.shaders.iter().any(|s| s.shadow) && crate::cullfirst::shadow_wait())
     }
 
     /// Graphics state of this pipeline, following `base` for quad-mask
@@ -1903,8 +1906,9 @@ impl Drop for Traced<'_> {
 
 /// Whether the program `hash` (a [`Shader`]'s, its first 16 hex digits) is the breakable-glass
 /// alpha prepass on an AMD card that leaves it out: `amdxc64` crashes compiling it on RX 9000
-/// cards (from larpcity/larp), so it is left out there and on AMD cards not known to compile it.
-/// RX 6000 and RX 7000 cards ([`GLASS_SAFE`]) make it: an RX 7900 XTX compiled and ran it,
+/// (from larpcity/larp) and on RDNA 2 / RX 6000 (issues #41, #47), so it is left out there and
+/// on AMD cards not known to compile it.
+/// RX 7000 / RDNA 3 cards ([`GLASS_SAFE`]) make it: an RX 7900 XTX compiled and ran it,
 /// and without it car glass drew black or flickered (issues #23, #24, #25).
 /// `LARP_AMD_GLASS_PREPASS=1` makes it on every card, `=0` leaves it out on every AMD card.
 /// Also what an offline warm leaves out.
@@ -1921,18 +1925,19 @@ pub(crate) fn left_out_on_amd(hash: &str) -> bool {
     !asked.unwrap_or_else(|| GLASS_SAFE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// The host is an RX 6000 or RX 7000 card (set from its device id at device creation,
+/// The host is an RX 7000 / RDNA 3 card (set from its device id at device creation,
 /// [`set_glass_safe_device`]), whose compiler makes the glass prepass.
 static GLASS_SAFE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Records whether the AMD host's `device` id is an RDNA 2 or RDNA 3 discrete card
-/// (`0x73A0`-`0x74FF`: Navi 21-24 and Navi 31-33).
+/// Records whether the AMD host's `device` id is an RDNA 3 discrete card
+/// (`0x7440`-`0x74FF`: Navi 31-33). RDNA 2 (`0x73A0`-`0x743F`) faults in
+/// `amdxc64` on `cad3ecfdcdcf2a7d` (#41, #47).
 pub fn set_glass_safe_device(device: u32) {
     GLASS_SAFE.store(glass_safe_device(device), std::sync::atomic::Ordering::Relaxed);
 }
 
 fn glass_safe_device(device: u32) -> bool {
-    matches!(device, 0x73A0..=0x74FF)
+    matches!(device, 0x7440..=0x74FF)
 }
 
 /// Whether one of `shaders` is left out on an AMD card ([`left_out_on_amd`]).
@@ -2458,12 +2463,15 @@ mod tests {
     }
 
     #[test]
-    fn glass_prepass_is_made_on_rdna2_and_rdna3_only() {
-        assert!(glass_safe_device(0x744C)); // RX 7900 XTX
-        assert!(glass_safe_device(0x7480)); // RX 7600
-        assert!(glass_safe_device(0x73BF)); // RX 6900 XT
-        assert!(!glass_safe_device(0x7550)); // RX 9070 XT
-        assert!(!glass_safe_device(0x7590)); // RX 9060 XT
+    fn glass_prepass_is_made_on_rdna3_only() {
+        assert!(glass_safe_device(0x744C)); // RX 7900 XTX (Navi 31)
+        assert!(glass_safe_device(0x747E)); // RX 7800 XT (Navi 32)
+        assert!(glass_safe_device(0x7480)); // RX 7600 (Navi 33)
+        assert!(!glass_safe_device(0x73BF)); // RX 6800/6900 XT (Navi 21, #47)
+        assert!(!glass_safe_device(0x73DF)); // RX 6700 XT (Navi 22, #41)
+        assert!(!glass_safe_device(0x743F)); // RX 6500 XT (Navi 24)
+        assert!(!glass_safe_device(0x7550)); // RX 9070 XT (RDNA 4)
+        assert!(!glass_safe_device(0x7590)); // RX 9060 XT (RDNA 4)
     }
 
     #[test]

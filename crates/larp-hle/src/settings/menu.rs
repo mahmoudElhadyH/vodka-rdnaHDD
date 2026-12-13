@@ -13,7 +13,7 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 use crate::modules::gameinput::mnk;
 use crate::vehicle::AutoCenterMode;
 
-use super::{Pick, QUEUED, State, file, save, state};
+use super::{Pick, QUEUED, State, file, save, state, zh};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -67,6 +67,8 @@ enum ControlRow {
     WheelWeaponSwitch,
     PromptStyle,
     Bind(usize),
+    ApplyStandardPreset,
+    ApplyClassicPreset,
     ResetDefaults,
 }
 
@@ -85,6 +87,8 @@ fn control_rows() -> Vec<ControlRow> {
     for i in 0..mnk::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
     }
+    rows.push(ControlRow::ApplyStandardPreset);
+    rows.push(ControlRow::ApplyClassicPreset);
     rows.push(ControlRow::ResetDefaults);
     rows
 }
@@ -209,26 +213,53 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             s.menu.rebind = None;
             s.menu.rebind_swallow = true;
             let meta = mnk::CONTROLS[rb.control_idx];
+            let label = if zh::enabled() {
+                zh::binding(meta.key).map_or(meta.label, |(l, _)| l)
+            } else {
+                meta.label
+            };
             if vk == 0x1B /* Esc */ {
-                s.menu.note = Some("Rebind cancelled.".to_owned());
+                s.menu.note = Some(if zh::enabled() {
+                    "已取消改键。".to_owned()
+                } else {
+                    "Rebind cancelled.".to_owned()
+                });
             } else if vk == 0x2E /* Delete */ {
                 s.menu.note = Some(match mnk::set_binding(meta.key, None) {
-                    Ok(path) => format!(
-                        "Cleared {} (saved {}).",
-                        meta.label,
-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
-                    ),
-                    Err(e) => format!("Cleared {}, could not save ({e}).", meta.label),
+                    Ok(path) => {
+                        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini");
+                        if zh::enabled() {
+                            format!("已清除 {label} (已保存到 {fname})。")
+                        } else {
+                            format!("Cleared {label} (saved {fname}).")
+                        }
+                    }
+                    Err(e) => {
+                        if zh::enabled() {
+                            format!("已清除 {label}，但保存失败 ({e})。")
+                        } else {
+                            format!("Cleared {label}, could not save ({e}).")
+                        }
+                    }
                 });
             } else {
                 let name = mnk::vk_name(vk);
                 s.menu.note = Some(match mnk::set_binding(meta.key, Some(vk)) {
-                    Ok(path) => format!(
-                        "Bound {} -> {name} ({}).",
-                        meta.label,
-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
-                    ),
-                    Err(e) => format!("Could not bind {} -> {name} ({e}).", meta.label),
+                    Ok(path) => {
+                        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini");
+                        if zh::enabled() {
+                            format!("已绑定 {label} -> {name} ({fname})。")
+                        } else {
+                            format!("Bound {label} -> {name} ({fname}).")
+                        }
+                    }
+                    Err(e) => {
+                        if zh::enabled() {
+                            format!("绑定 {label} -> {name} 失败 ({e})。")
+                        } else {
+                            format!("Could not bind {label} -> {name} ({e}).")
+                        }
+                    }
                 });
             }
             show(s);
@@ -319,7 +350,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         ControlRow::SprintMode => mnk::SprintMode::ALL.len(),
         ControlRow::VehicleAutoCenter => 3,
         ControlRow::PromptStyle => mnk::PromptMode::ALL.len(),
-        ControlRow::Bind(_) | ControlRow::ResetDefaults => 0,
+        ControlRow::Bind(_) | ControlRow::ApplyStandardPreset | ControlRow::ApplyClassicPreset | ControlRow::ResetDefaults => 0,
     }
 }
 
@@ -344,7 +375,7 @@ fn control_current_idx(row: ControlRow) -> usize {
             .iter()
             .position(|&m| m == mnk::prompt_mode())
             .unwrap_or(0),
-        ControlRow::Bind(_) | ControlRow::ResetDefaults => 0,
+        ControlRow::Bind(_) | ControlRow::ApplyStandardPreset | ControlRow::ApplyClassicPreset | ControlRow::ResetDefaults => 0,
     }
 }
 
@@ -380,7 +411,7 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
             .unwrap_or_default()
             .as_str()
             .to_owned(),
-        ControlRow::Bind(_) | ControlRow::ResetDefaults => String::new(),
+        ControlRow::Bind(_) | ControlRow::ApplyStandardPreset | ControlRow::ApplyClassicPreset | ControlRow::ResetDefaults => String::new(),
     }
 }
 
@@ -448,7 +479,7 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
                 format!("Prompts -> {} (next start, {})", mode.as_str(), file_label(&p))
             })
         }
-        ControlRow::Bind(_) | ControlRow::ResetDefaults => return,
+        ControlRow::Bind(_) | ControlRow::ApplyStandardPreset | ControlRow::ApplyClassicPreset | ControlRow::ResetDefaults => return,
     };
     s.menu.note = Some(match res {
         Ok(msg) => msg,
@@ -487,7 +518,11 @@ fn act_on_controls(s: &mut State, act: u32) {
         s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         if !mnk::enabled() {
-            s.menu.note = Some("Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned());
+            s.menu.note = Some(if zh::enabled() {
+                "键鼠控制未启用 (请检查 Enabled=1 或 bindings.ini 语法)。".to_owned()
+            } else {
+                "Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned()
+            });
             return;
         }
         match row {
@@ -495,13 +530,61 @@ fn act_on_controls(s: &mut State, act: u32) {
                 s.menu.rebind = Some(Rebind { control_idx: i, wait_release: true });
                 return;
             }
+            ControlRow::ApplyStandardPreset => {
+                s.menu.note = Some(match mnk::apply_layout_preset(false) {
+                    Ok(p) => {
+                        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini");
+                        if zh::enabled() {
+                            format!("已切换为默认键位预设 (保留灵敏度与其他改键, {fname})。")
+                        } else {
+                            format!("Applied Default (Standard) layout preset ({fname}).")
+                        }
+                    }
+                    Err(e) => {
+                        if zh::enabled() {
+                            format!("写入 bindings.ini 失败 ({e})。")
+                        } else {
+                            format!("Could not update bindings.ini ({e}).")
+                        }
+                    }
+                });
+            }
+            ControlRow::ApplyClassicPreset => {
+                s.menu.note = Some(match mnk::apply_layout_preset(true) {
+                    Ok(p) => {
+                        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini");
+                        if zh::enabled() {
+                            format!("已切换为经典键位预设 (保留灵敏度与其他改键, {fname})。")
+                        } else {
+                            format!("Applied Classic layout preset ({fname}).")
+                        }
+                    }
+                    Err(e) => {
+                        if zh::enabled() {
+                            format!("写入 bindings.ini 失败 ({e})。")
+                        } else {
+                            format!("Could not update bindings.ini ({e}).")
+                        }
+                    }
+                });
+            }
             ControlRow::ResetDefaults => {
                 s.menu.note = Some(match mnk::reset_defaults() {
-                    Ok(p) => format!(
-                        "Reset controls to defaults ({}).",
-                        p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
-                    ),
-                    Err(e) => format!("Could not reset bindings.ini ({e})."),
+                    Ok(p) => {
+                        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini");
+                        if zh::enabled() {
+                            format!("已恢复全部默认键鼠控制 ({fname})。")
+                        } else {
+                            format!("Reset all controls to defaults ({fname}).")
+                        }
+                    }
+                    Err(e) => {
+                        if zh::enabled() {
+                            format!("重置 bindings.ini 失败 ({e})。")
+                        } else {
+                            format!("Could not reset bindings.ini ({e}).")
+                        }
+                    }
                 });
             }
             _ => s.menu.edit = Some(control_current_idx(row)),
@@ -559,9 +642,11 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
-                s.menu.note = Some(format!(
-                    "Fixed by {var} in the environment: not changed here."
-                ))
+                s.menu.note = Some(if zh::enabled() {
+                    format!("已被环境变量 {var} 锁定，无法在此修改。")
+                } else {
+                    format!("Fixed by {var} in the environment: not changed here.")
+                })
             }
             None => s.menu.edit = Some(index(s.opts[o].wanted)),
         }
@@ -626,15 +711,46 @@ fn change(s: &mut State, o: usize, to: Pick) {
 
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
-    for word in text.split_whitespace() {
-        let line = lines.last_mut().expect("one line at least");
-        if !line.is_empty() && line.len() + 1 + word.len() > width {
-            lines.push(word.to_owned());
+    let mut col = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        // Collect a single CJK/wide character as its own breakable token, or a
+        // contiguous run of non-whitespace narrow characters as one word.
+        let mut token = String::new();
+        let mut token_w = 0usize;
+        if overlay::char_width(c) > 1 {
+            let ch = chars.next().unwrap();
+            token.push(ch);
+            token_w = overlay::char_width(ch);
         } else {
-            if !line.is_empty() {
-                line.push(' ');
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() || overlay::char_width(ch) > 1 {
+                    break;
+                }
+                token.push(ch);
+                token_w += overlay::char_width(ch);
+                chars.next();
             }
-            line.push_str(word);
+        }
+        let line = lines.last_mut().expect("one line at least");
+        let need_space = !line.is_empty()
+            && line.chars().last().is_some_and(|prev| overlay::char_width(prev) == 1)
+            && token.chars().next().is_some_and(|next| overlay::char_width(next) == 1);
+        let sep = usize::from(need_space);
+        if !line.is_empty() && col + sep + token_w > width {
+            lines.push(token);
+            col = token_w;
+        } else {
+            if need_space {
+                line.push(' ');
+                col += 1;
+            }
+            line.push_str(&token);
+            col += token_w;
         }
     }
     lines
@@ -653,105 +769,199 @@ fn rule() -> Row {
 }
 
 fn when_text(when: When) -> (&'static str, Tone) {
-    match when {
-        When::Now => ("now", Tone::Now),
-        When::Reset => ("now, resets", Tone::Now),
-        When::Start(_) => ("next start", Tone::Later),
-    }
+    let tone = match when {
+        When::Now | When::Reset => Tone::Now,
+        When::Start(_) => Tone::Later,
+    };
+    let text = if zh::enabled() {
+        zh::when_short(when)
+    } else {
+        match when {
+            When::Now => "now",
+            When::Reset => "now, resets",
+            When::Start(_) => "next start",
+        }
+    };
+    (text, tone)
 }
 
 fn title_bar(page: usize) -> Row {
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 42;
-    for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
-            format!("[{name}]")
-        } else {
-            format!(" {name} ")
-        };
-        let width = text.len() as u16 + 1;
+    let is_zh = zh::enabled();
+    let heading = if is_zh { "设置" } else { "Settings" };
+    let names = if is_zh {
+        ["画面", "实验性", "控制"]
+    } else {
+        ["Picture", "Untested", "Controls"]
+    };
+    let mut title = vec![span(1, heading, Tone::Heading)];
+    let tabs: Vec<(String, Tone, u16)> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let tone = if i == page { Tone::Value } else { Tone::Dim };
+            let text = if i == page {
+                format!("[{name}]")
+            } else {
+                format!(" {name} ")
+            };
+            let w = overlay::display_width(&text) as u16;
+            (text, tone, w)
+        })
+        .collect();
+    let total_w: u16 = tabs.iter().map(|(_, _, w)| *w + 1).sum();
+    let mut column = COLUMNS.saturating_sub(total_w + 1);
+    for (text, tone, w) in tabs {
         title.push(span(column, text, tone));
-        column += width;
+        column += w + 1;
     }
     row(Band::Title, title)
 }
 
 fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+    let is_zh = zh::enabled();
+    let fmt_val = |v: &str| if is_zh { zh::choice(v) } else { v.to_owned() };
+    let when_now = if is_zh { "立即生效" } else { "now" };
+    let when_next = if is_zh { "下次启动" } else { "next start" };
+    let when_rebind = if is_zh { "改键" } else { "rebind" };
     match r {
         ControlRow::AimSensitivity => (
-            "Aim sensitivity",
+            if is_zh { "瞄准灵敏度" } else { "Aim sensitivity" },
             format!("{:.4}", mnk::aim_sensitivity()),
-            "now",
-            "1:1 native mouse sensitivity (rad/count). Hotkeys: [ / ] adjust live.",
+            when_now,
+            if is_zh {
+                "1:1 原生鼠标灵敏度 (弧度/计数)。快捷键：[ / ] 实时微调。"
+            } else {
+                "1:1 native mouse sensitivity (rad/count). Hotkeys: [ / ] adjust live."
+            },
         ),
         ControlRow::StickSensitivity => (
-            "Stick sensitivity",
+            if is_zh { "摇杆模拟灵敏度" } else { "Stick sensitivity" },
             format!("{:.3}", mnk::stick_sensitivity()),
-            "now",
-            "Mouse-to-right-stick speed (used on weapon wheel and Alt RightStickMouse).",
+            when_now,
+            if is_zh {
+                "鼠标转右摇杆速度 (用于武器轮与按住 Alt 时的右摇杆模式)。"
+            } else {
+                "Mouse-to-right-stick speed (used on weapon wheel and Alt RightStickMouse)."
+            },
         ),
         ControlRow::InvertY => (
-            "Invert Y",
-            if mnk::invert_y() { "on" } else { "off" }.to_owned(),
-            "now",
-            "Invert vertical 1:1 mouse aiming.",
+            if is_zh { "反转 Y 轴" } else { "Invert Y" },
+            fmt_val(if mnk::invert_y() { "on" } else { "off" }),
+            when_now,
+            if is_zh {
+                "反转 1:1 鼠标瞄准的垂直方向。"
+            } else {
+                "Invert vertical 1:1 mouse aiming."
+            },
         ),
         ControlRow::SprintMode => (
-            "Sprint mode",
+            if is_zh { "冲刺模式" } else { "Sprint mode" },
             mnk::sprint_mode().as_str().to_owned(),
-            "now",
-            "Optional Auto-Sprint mode: tap (auto-tap A), holda (hold A), click/hold (LS for Standard FPS).",
+            when_now,
+            if is_zh {
+                "可选自动冲刺模式：tap (自动连点A)、holda (按住A)、click/hold (标准FPS左摇杆)。"
+            } else {
+                "Optional Auto-Sprint mode: tap (auto-tap A), holda (hold A), click/hold (LS for Standard FPS)."
+            },
         ),
         ControlRow::KeyboardDriving => (
-            "Keyboard driving",
-            if mnk::keyboard_driving_setting() { "on" } else { "off" }.to_owned(),
-            "now",
-            "W/S gas/brake, Shift/Ctrl lean, Space handbrake (boats keep jump), Q/E aircraft yaw. F5 toggles.",
+            if is_zh { "键盘驾驶" } else { "Keyboard driving" },
+            fmt_val(if mnk::keyboard_driving_setting() { "on" } else { "off" }),
+            when_now,
+            if is_zh {
+                "W/S 油门刹车，Shift/Ctrl 压车，Space 手刹(船只跳跃)，Q/E 飞机偏航。F5 切换。"
+            } else {
+                "W/S gas/brake, Shift/Ctrl lean, Space handbrake (boats keep jump), Q/E aircraft yaw. F5 toggles."
+            },
         ),
         ControlRow::VehicleAutoCenter => (
-            "Vehicle auto-center",
-            match mnk::vehicle_auto_center_mode() {
+            if is_zh { "载具镜头自动回正" } else { "Vehicle auto-center" },
+            fmt_val(match mnk::vehicle_auto_center_mode() {
                 AutoCenterMode::Off => "off",
                 AutoCenterMode::Auto => "auto (1.5s)",
                 AutoCenterMode::On => "on",
-            }
-            .to_owned(),
-            if crate::vehicle::auto_center_hook_active() { "now" } else { "next start" },
-            "Vehicle follow camera: auto (1.5s mouse hold), off (never), or on (stock). F8 cycles live.",
+            }),
+            if crate::vehicle::auto_center_hook_active() { when_now } else { when_next },
+            if is_zh {
+                "载具跟随镜头：自动 (移动鼠标后暂停1.5秒)、关 (从不) 或 开 (原版)。F8 实时切换。"
+            } else {
+                "Vehicle follow camera: auto (1.5s mouse hold), off (never), or on (stock). F8 cycles live."
+            },
         ),
         ControlRow::NativeActions => (
-            "Native PC actions",
-            if mnk::native_actions_enabled() { "on" } else { "off" }.to_owned(),
-            "now",
-            "Surgical GTA VI native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
+            if is_zh { "原生 PC 动作" } else { "Native PC actions" },
+            fmt_val(if mnk::native_actions_enabled() { "on" } else { "off" }),
+            when_now,
+            if is_zh {
+                "原生 PC 操控增强：滚轮切枪、H 车灯、G 快捷投掷、X 换肩、Ctrl 下潜、右键车内瞄准。"
+            } else {
+                "Surgical GTA VI native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim."
+            },
         ),
         ControlRow::WheelWeaponSwitch => (
-            "Wheel weapon switch",
-            if mnk::wheel_weapon_switch_enabled() { "on" } else { "off" }.to_owned(),
-            "now",
-            "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected).",
+            if is_zh { "滚轮切换武器" } else { "Wheel weapon switch" },
+            fmt_val(if mnk::wheel_weapon_switch_enabled() { "on" } else { "off" }),
+            when_now,
+            if is_zh {
+                "步行时用鼠标滚轮切换武器，并在武器轮内切换物品 (不影响地图缩放和菜单)。"
+            } else {
+                "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected)."
+            },
         ),
         ControlRow::PromptStyle => (
-            "Button prompts",
-            mnk::prompt_mode().as_str().to_owned(),
-            "next start",
-            "On-screen icon style: auto (PC key caps with bindings.ini), keys, xbox, or playstation.",
+            if is_zh { "按键图标风格" } else { "Button prompts" },
+            fmt_val(mnk::prompt_mode().as_str()),
+            when_next,
+            if is_zh {
+                "屏幕按键提示风格：自动 (带 bindings.ini 显示键鼠)、键鼠、Xbox 或 PlayStation。"
+            } else {
+                "On-screen icon style: auto (PC key caps with bindings.ini), keys, xbox, or playstation."
+            },
         ),
         ControlRow::Bind(i) => {
             let m = mnk::CONTROLS[i];
-            (m.label, mnk::format_binding(m.key), "rebind", m.about)
+            let (label, about) = if is_zh {
+                zh::binding(m.key).unwrap_or((m.label, m.about))
+            } else {
+                (m.label, m.about)
+            };
+            (label, mnk::format_binding(m.key), when_rebind, about)
         }
+        ControlRow::ApplyStandardPreset => (
+            if is_zh { "键位预设: 默认 (GTA VI 默认方案)" } else { "Preset: Default (GTA VI Standard)" },
+            fmt_val("press Enter"),
+            when_now,
+            if is_zh {
+                "仅更新 A/B/X/LS/View/Sprint 匹配游戏默认方案 (保留灵敏度与其他设置)。"
+            } else {
+                "Updates A/B/X/LS/View/Sprint for GTA VI Default (preserves sensitivity & other settings)."
+            },
+        ),
+        ControlRow::ApplyClassicPreset => (
+            if is_zh { "键位预设: 经典 (Classic 方案)" } else { "Preset: Classic (GTA V Style)" },
+            fmt_val("press Enter"),
+            when_now,
+            if is_zh {
+                "仅更新 A/B/X/LS/View/Sprint 匹配游戏内 Classic 方案 (保留灵敏度与其他设置)。"
+            } else {
+                "Updates A/B/X/LS/View/Sprint for GTA VI Classic (preserves sensitivity & other settings)."
+            },
+        ),
         ControlRow::ResetDefaults => (
-            "Reset controls to defaults",
-            "press Enter".to_owned(),
-            "now",
-            "Restore all default Mouse & Keyboard settings and bindings in bindings.ini.",
+            if is_zh { "恢复全部默认控制设置" } else { "Reset all controls to defaults" },
+            fmt_val("press Enter"),
+            when_now,
+            if is_zh {
+                "将 bindings.ini 中的所有灵敏度、开关与按键绑定全部恢复为默认值。"
+            } else {
+                "Restore all sensitivity, toggle, and key binding values in bindings.ini to defaults."
+            },
         ),
     }
 }
 
 fn show_controls(s: &State) {
+    let is_zh = zh::enabled();
     let list = control_rows();
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
     let top = s.menu.top[CONTROLS_PAGE];
@@ -760,7 +970,15 @@ fn show_controls(s: &State) {
     rows.push(row(
         Band::Plain,
         vec![
-            span(1, "Live Mouse & Keyboard (set in-game Controls preset to Classic).", Tone::Dim),
+            span(
+                1,
+                if is_zh {
+                    "实时键鼠设置 (默认匹配游戏默认方案；底部可一键切换经典/Classic 预设)。"
+                } else {
+                    "Live Mouse & Keyboard (matches GTA VI Default; Classic preset below)."
+                },
+                Tone::Dim,
+            ),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
         ],
     ));
@@ -775,16 +993,26 @@ fn show_controls(s: &State) {
         let (label, value, when, _) = control_row_view(item);
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let when_tone = match when {
-            "next start" => Tone::Later,
-            "rebind" => Tone::Dim,
+            "next start" | "下次启动" => Tone::Later,
+            "rebind" | "改键" => Tone::Dim,
             _ => Tone::Now,
         };
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
         if selected && s.menu.rebind.is_some() {
-            spans.push(span(VALUE_AT, "[ Press key... ]", Tone::Later));
-            spans.push(span(WHEN_AT, "listening", Tone::Later));
+            spans.push(span(
+                VALUE_AT,
+                if is_zh { "[ 请按键... ]" } else { "[ Press key... ]" },
+                Tone::Later,
+            ));
+            spans.push(span(
+                WHEN_AT,
+                if is_zh { "等待按键" } else { "listening" },
+                Tone::Later,
+            ));
         } else if let Some(e) = s.menu.edit.filter(|_| selected) {
-            spans.push(span(VALUE_AT, format!("< {} >", control_choice_text(item, e)), Tone::Value));
+            let choice = control_choice_text(item, e);
+            let choice = if is_zh { zh::choice(&choice) } else { choice };
+            spans.push(span(VALUE_AT, format!("< {choice} >"), Tone::Value));
             spans.push(span(WHEN_AT, when, when_tone));
         } else {
             spans.push(span(VALUE_AT, value, Tone::Value));
@@ -802,9 +1030,19 @@ fn show_controls(s: &State) {
     }
 
     let effect_text = if s.menu.rebind.is_some() {
-        "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned()
+        if is_zh {
+            "按任意键盘按键或鼠标1..5键进行绑定。Esc 取消；Delete 清除绑定。".to_owned()
+        } else {
+            "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned()
+        }
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
-        format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text)
+        if is_zh {
+            format!("默认: {}。立即生效并自动保存到 bindings.ini。", mnk::CONTROLS[i].default_text)
+        } else {
+            format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text)
+        }
+    } else if is_zh {
+        "立即生效并保存到 bindings.ini。快捷键：F5 步行模式、F6 光标、F8 镜头回正、[/] 灵敏度。".to_owned()
     } else {
         "Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.".to_owned()
     };
@@ -818,19 +1056,34 @@ fn show_controls(s: &State) {
     }
 
     let status = s.menu.note.clone().unwrap_or_else(|| match mnk::bindings_path() {
-        Some(p) => format!("File: {}", p.display()),
-        None => "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini).".to_owned(),
+        Some(p) => {
+            if is_zh {
+                format!("文件: {}", p.display())
+            } else {
+                format!("File: {}", p.display())
+            }
+        }
+        None => {
+            if is_zh {
+                "未启用：键鼠控制已关闭 (LARP_MNK=0、Enabled=0 或 bindings.ini 语法错误)。".to_owned()
+            } else {
+                "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini).".to_owned()
+            }
+        }
     });
     let max_status = (COLUMNS - 2) as usize;
-    let status = if status.chars().count() > max_status {
-        let tail: String = status
-            .chars()
-            .rev()
-            .take(max_status - 3)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+    let status = if overlay::display_width(&status) > max_status {
+        let mut kept = Vec::new();
+        let mut w = 3usize;
+        for c in status.chars().rev() {
+            let cw = overlay::char_width(c);
+            if w + cw > max_status {
+                break;
+            }
+            kept.push(c);
+            w += cw;
+        }
+        let tail: String = kept.into_iter().rev().collect();
         format!("...{tail}")
     } else {
         status
@@ -838,9 +1091,19 @@ fn show_controls(s: &State) {
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
-        "Press key or Mouse1-5   Esc cancel   Delete clear"
+        if is_zh {
+            "按键盘或鼠标1-5键绑定   Esc 取消   Delete 清除"
+        } else {
+            "Press key or Mouse1-5   Esc cancel   Delete clear"
+        }
     } else if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+        if is_zh {
+            "左右键选择   A/Enter 确认   B/Esc 取消"
+        } else {
+            "Left/Right choose   A/Enter set   B/Esc cancel"
+        }
+    } else if is_zh {
+        "上下移动  左右切页  Enter 修改/改键  Esc 关闭  F10 隐藏"
     } else {
         "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
     };
@@ -855,14 +1118,27 @@ fn show(s: &State) {
         show_controls(s);
         return;
     }
+    let is_zh = zh::enabled();
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     rows.push(title_bar(page));
     let about_page = match PAGES[page] {
-        Page::Picture => "Read in the title's code.",
-        Page::Untested => "Read by the title; their effect on this host is not known.",
+        Page::Picture => {
+            if is_zh {
+                "由游戏代码直接读取的核心画面设置。"
+            } else {
+                "Read in the title's code."
+            }
+        }
+        Page::Untested => {
+            if is_zh {
+                "游戏内部读取的高级选项，在当前平台上的效果尚未完全验证。"
+            } else {
+                "Read by the title; their effect on this host is not known."
+            }
+        }
     };
     rows.push(row(
         Band::Plain,
@@ -880,23 +1156,33 @@ fn show(s: &State) {
         let opt = &s.opts[o];
         let selected = top + slot == at;
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
+        let label = if is_zh {
+            zh::setting(opt.def.key).map_or(opt.def.label, |(l, _)| l)
+        } else {
+            opt.def.label
+        };
+        let mut spans = vec![span(LABEL_AT, label, label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(WHEN_AT, "environment", Tone::Fixed));
+                let val = if is_zh { zh::choice(text) } else { text.clone() };
+                spans.push(span(VALUE_AT, val, Tone::Fixed));
+                spans.push(span(
+                    WHEN_AT,
+                    if is_zh { "环境变量" } else { "environment" },
+                    Tone::Fixed,
+                ));
             }
             (None, Some(e)) => {
-                spans.push(span(
-                    VALUE_AT,
-                    format!("< {} >", opt.text(pick(e))),
-                    Tone::Value,
-                ));
+                let raw = opt.text(pick(e));
+                let val = if is_zh { zh::choice(&raw) } else { raw };
+                spans.push(span(VALUE_AT, format!("< {val} >"), Tone::Value));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
             (None, None) => {
-                spans.push(span(VALUE_AT, opt.text(opt.wanted), Tone::Value));
+                let raw = opt.text(opt.wanted);
+                let val = if is_zh { zh::choice(&raw) } else { raw };
+                spans.push(span(VALUE_AT, val, Tone::Value));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
@@ -912,7 +1198,14 @@ fn show(s: &State) {
     }
     rows.push(rule());
     let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
+    let mut about = selected.map_or_else(Vec::new, |o| {
+        let desc = if is_zh {
+            zh::setting(o.def.key).map_or(o.def.about, |(_, a)| a)
+        } else {
+            o.def.about
+        };
+        wrap(desc, (COLUMNS - 2) as usize)
+    });
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
@@ -920,7 +1213,11 @@ fn show(s: &State) {
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
-                format!("Fixed by {var}={text} in the environment; the file's value is not used."),
+                if is_zh {
+                    format!("已被环境变量 {var}={text} 锁定，settings.ini 中的值不会生效。")
+                } else {
+                    format!("Fixed by {var}={text} in the environment; the file's value is not used.")
+                },
                 Tone::Fixed,
                 String::new(),
             ),
@@ -932,11 +1229,17 @@ fn show(s: &State) {
                     Tone::Later
                 };
                 let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                    format!("This run: {}.", o.text(o.running))
+                    let cur = o.text(o.running);
+                    if is_zh {
+                        format!("本次运行值: {}。", zh::choice(&cur))
+                    } else {
+                        format!("This run: {cur}.")
+                    }
                 } else {
                     super::ours_status(o.def.target)
                 };
-                (file::when(when), tone, running)
+                let detail = if is_zh { zh::when_detail(when) } else { file::when(when) };
+                (detail, tone, running)
             }
         },
         None => (String::new(), Tone::Dim, String::new()),
@@ -954,14 +1257,24 @@ fn show(s: &State) {
             Band::Plain,
             vec![span(
                 1,
-                "No hooks for this build: the title's settings are not changed.",
+                if is_zh {
+                    "当前游戏版本无设置钩子：无法修改游戏内设置。"
+                } else {
+                    "No hooks for this build: the title's settings are not changed."
+                },
                 Tone::Fixed,
             )],
         );
     }
     rows.push(rule());
     let hints = if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+        if is_zh {
+            "左右键选择   A/Enter 确认   B/Esc 取消"
+        } else {
+            "Left/Right choose   A/Enter set   B/Esc cancel"
+        }
+    } else if is_zh {
+        "上下移动   左右切页   A/Enter 修改   B/Esc 关闭   F10 隐藏"
     } else {
         "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
     };
@@ -986,6 +1299,49 @@ mod tests {
             assert!(about.len() <= ABOUT_ROWS, "{key}: {about:?}");
             assert!(def.about.starts_with("Experimental"), "{key}");
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
+        }
+    }
+
+    #[test]
+    fn chinese_menu_translations_cover_all_items_and_fit_panel() {
+        let max_label = usize::from(VALUE_AT - LABEL_AT);
+        let max_about = usize::from(COLUMNS - 2);
+        for def in larp_game::settings::SETTINGS {
+            if def.at_launch() || def.ini_only() {
+                continue;
+            }
+            let (label, about) = zh::setting(def.key)
+                .unwrap_or_else(|| panic!("missing Chinese translation for setting {}", def.key));
+            assert!(
+                overlay::display_width(label) < max_label,
+                "setting {} Chinese label too wide: {label} ({})",
+                def.key,
+                overlay::display_width(label)
+            );
+            let lines = wrap(about, max_about);
+            assert!(
+                lines.len() <= ABOUT_ROWS,
+                "setting {} Chinese about overflows {} rows: {lines:?}",
+                def.key,
+                ABOUT_ROWS
+            );
+        }
+        for meta in mnk::CONTROLS {
+            let (label, about) = zh::binding(meta.key)
+                .unwrap_or_else(|| panic!("missing Chinese translation for binding {}", meta.key));
+            assert!(
+                overlay::display_width(label) < max_label,
+                "binding {} Chinese label too wide: {label} ({})",
+                meta.key,
+                overlay::display_width(label)
+            );
+            let lines = wrap(about, max_about);
+            assert!(
+                lines.len() <= ABOUT_ROWS,
+                "binding {} Chinese about overflows {} rows: {lines:?}",
+                meta.key,
+                ABOUT_ROWS
+            );
         }
     }
 }

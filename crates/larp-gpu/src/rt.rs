@@ -3707,10 +3707,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 flags &= !0x20;
             }
             let updating = flags & 0x20 != 0;
-            if updating {
+            if updating && larp_shader::emit::host_nvidia() {
                 // In-place AS updates must not re-flag ALLOW_COMPACTION or emit post-build
                 // compacted-size queries on NVIDIA, avoiding Xid 109 / CardWait hangs on
-                // updated/compacted BLASes.
+                // updated/compacted BLASes. Elsewhere an update keeps the flags of the build it
+                // updates, as D3D12 asks: on an RX 7800 XT, updates that gave the flag up had
+                // every compacting copy of an updated structure made a full-size clone, refused
+                // as larger than the title's range, and rays missed those structures
+                // (iceboerg00/larp-amd 5414ec2, `updates_drop_compaction`).
                 flags &= !ALLOW_COMPACTION;
             }
             let instance_descs = instances.map_or(0, |t| t.0);

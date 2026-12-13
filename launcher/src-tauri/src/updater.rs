@@ -679,19 +679,38 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
     let (launcher_bytes, installed_vodka_exe) = apply_archive(archive_file, &install_dir)?;
     drop(temp);
 
-    // Migrate saved launcher-config.json from legacy larp.exe -> vodka.exe if applicable.
-    if installed_vodka_exe {
-        if let Ok(mut cfg) = Config::load(base) {
-            if crate::config::migrate_core_exe(&mut cfg.paths, Some(&install_dir)) {
+    // Migrate saved launcher-config.json from legacy larp.exe -> vodka.exe if applicable,
+    // and clear cached shaders/pipelines so the updated build recompiles them before Play.
+    let cache_dir = match Config::load(base) {
+        Ok(mut cfg) => {
+            if installed_vodka_exe
+                && crate::config::migrate_core_exe(&mut cfg.paths, Some(&install_dir))
+            {
                 let _ = cfg.save(base);
             }
+            if cfg.paths.cache_dir.as_os_str().is_empty() {
+                base.join("cache")
+            } else {
+                cfg.paths.cache_dir
+            }
         }
+        Err(_) => base.join("cache"),
+    };
+    if installed_vodka_exe {
         // Best-effort cleanup of stale larp.exe when vodka.exe is now installed alongside it.
         let legacy = install_dir.join("larp.exe");
         if legacy.is_file() && install_dir.join("vodka.exe").is_file() {
             let _ = fs::remove_file(&legacy);
         }
     }
+    emit_progress(
+        app,
+        "installing",
+        "Clearing shader and pipeline cache for recompilation…",
+        0,
+        None,
+    );
+    process::mark_recompile_after_update(base, &cache_dir, &info.latest_version);
 
     let mut relaunch_target = current_exe.clone();
     if let Some(new_launcher) = launcher_bytes {
