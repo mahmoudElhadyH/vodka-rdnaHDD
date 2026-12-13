@@ -548,7 +548,9 @@ pub(crate) struct Wanted<'a> {
 /// zlib alone is not stored: its inflate is a small part of the requests'
 /// time, and a hit would read more bytes than the source it saves.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    if request.options & BCPACK == 0
+        && (!super::hdd::raw_cache_enabled() || request.source_size > 256 * 1024)
+    {
         return None;
     }
     match STATE.load(Acquire) {
