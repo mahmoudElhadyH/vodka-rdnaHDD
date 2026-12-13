@@ -32,9 +32,9 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'cacheDir',
-    label: 'Shader Cache Directory',
+    label: 'Shader & Streaming Cache Directory',
     shortLabel: 'Cache',
-    help: 'Compiled shaders and pipeline cache',
+    help: 'Compiled shaders, pipeline data, and DirectStorage decoded BCPack cache. Choose a folder on your SSD for faster repeat loads.',
   },
   {
     key: 'bindings',
@@ -216,6 +216,16 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: pairChoices('5', '6', '7', '8'),
   },
   {
+    key: 'titleAffinity',
+    label: 'Subrender CPU Affinity',
+    description: 'Fast lets added render-recording workers use all logical processors (recommended). Keep Original preserves the game’s built-in five-processor affinity mask.',
+    control: 'select',
+    choices: [
+      ['fast', 'Fast · Use All Logical Processors'],
+      ['keep', 'Keep Original Affinity'],
+    ],
+  },
+  {
     key: 'dlssPreset',
     label: 'DLSS Render Preset',
     description: 'Transformer / CNN render preset for DLSS. Layer defaults to Preset K.',
@@ -274,11 +284,11 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dstorageCacheGb',
     label: 'DirectStorage Cache Cap',
-    description: 'Maximum decoded data kept in the DirectStorage disk cache.',
+    description: 'Keeps decoded BCPack chunks in the DirectStorage cache under the selected Cache Directory. Default 20 GiB; put that directory on an SSD to speed repeat loads without writing cache data to the HDD.',
     control: 'integer',
     min: 0,
-    placeholder: '256',
-    unit: 'GB',
+    placeholder: '20',
+    unit: 'GiB',
   },
   {
     key: 'mfgUnlocker',
@@ -467,6 +477,7 @@ export const advancedEngineFields: string[] = [
   'asyncCompute',
   'lazyPipelines',
   'subrenderWorkers',
+  'titleAffinity',
   'mipBias',
   'streamBudget',
   'cardBudget',

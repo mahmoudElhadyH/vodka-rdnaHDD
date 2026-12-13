@@ -1456,6 +1456,17 @@ pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
     Some((REFUSED_TOTAL.load(Relaxed), used, budget))
 }
 
+/// Current title Streaming Pool telemetry: used bytes, budget bytes and its
+/// starvation latch. The native and elastic pool budget remain owned by this pager.
+pub(crate) fn stream_pool_snapshot() -> Option<(u64, u64, u8)> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let (used, budget) = title_use();
+    let starved = unsafe { (title().starved as *const u8).read_volatile() };
+    Some((used, budget, starved))
+}
+
 // ---------------------------------------------------------------------------
 // The elastic budget.
 //

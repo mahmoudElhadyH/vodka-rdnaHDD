@@ -34,6 +34,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod hdd;
 mod stats;
 mod store;
 
@@ -157,7 +158,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id));
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File::new(file, id, &name),
+    );
     put(out, file)
 }
 
@@ -278,15 +282,19 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// Physical HDD detection and per-file request priority for Soft HDD mode.
+    hdd: hdd::FileInfo,
 }
 
 impl File {
-    fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
+    fn new(file: std::fs::File, id: Option<store::FileId>, path: &str) -> Self {
+        let hdd = hdd::FileInfo::new(&file, path);
         Self {
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id,
+            hdd,
         }
     }
 
@@ -389,6 +397,8 @@ const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
+/// How far urgent-only and fast-only workers scan past a blocked queue head.
+const HDD_POLICY_SCAN: usize = 64;
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -539,14 +549,17 @@ fn scheduler() -> Option<&'static Scheduler> {
                 },
                 |n| n.clamp(1, 64),
             );
-        let started = (0..workers)
-            .filter(|i| {
-                std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
-                    .is_ok()
-            })
-            .count();
+        let mut started = 0usize;
+        for worker_index in 0..workers {
+            let name = format!("dstorage {worker_index}");
+            if std::thread::Builder::new()
+                .name(name)
+                .spawn(move || work(scheduler, worker_index, workers))
+                .is_ok()
+            {
+                started += 1;
+            }
+        }
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
@@ -580,7 +593,7 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, worker_index: usize, worker_count: usize) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
@@ -594,7 +607,8 @@ fn work(scheduler: &'static Scheduler) {
     }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let policy = hdd::worker_policy(worker_index, worker_count);
+        let Some(mut job) = lanes.start_for(policy) else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -629,25 +643,76 @@ fn work(scheduler: &'static Scheduler) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        // Wake fast-only / urgent-only workers to re-evaluate queue fronts
+        // after an HDD request completes or staging room becomes available.
+        scheduler.work.notify_all();
     }
 }
 
+fn worker_can_take(policy: hdd::WorkerPolicy, queued: &QueuedRequest) -> bool {
+    if policy == hdd::WorkerPolicy::Any {
+        return true;
+    }
+    let Some(source) = queued.request.file_source() else {
+        return true;
+    };
+    // SAFETY: QueuedRequest holds a reference to this open file until the job
+    // leaves the scheduler, so its FileInfo and optional store identity stay live.
+    let file = unsafe { &*source };
+    if !file.state.hdd.is_hdd() {
+        return true;
+    }
+    // A decoded-result cache candidate is SSD work even when its source archive
+    // is on HDD. might_hit is only a hint; execute() still validates the record.
+    let cache_hit_candidate = store::wanted(&queued.request, file.state.id.as_ref())
+        .is_some_and(|wanted| wanted.might_hit());
+    if cache_hit_candidate {
+        return true;
+    }
+    match policy {
+        hdd::WorkerPolicy::Any => true,
+        hdd::WorkerPolicy::UrgentOnly => file.state.hdd.class() == 2,
+        hdd::WorkerPolicy::FastOnly => false,
+    }
+}
+
+fn eligible_candidate(
+    lane: &Lane,
+    policy: hdd::WorkerPolicy,
+) -> Option<(usize, u64, u64)> {
+    let scan = if policy == hdd::WorkerPolicy::Any {
+        1
+    } else {
+        HDD_POLICY_SCAN
+    };
+    lane.reads
+        .iter()
+        .take(scan)
+        .enumerate()
+        .find_map(|(index, (seq, request, _, _))| {
+            worker_can_take(policy, request)
+                .then_some((index, *seq, staging_bytes(request)))
+        })
+}
+
 impl Lanes {
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any). If the winning lane's
-    /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
-    /// smaller front requests from other lanes to bypass, then pauses bypasses
-    /// until in-flight staging drains enough for the blocked winner (or
-    /// `staged == 0` for oversized requests).
+    /// Default worker policy: no HDD lane split. Tests and callers that need
+    /// all queued requests retain the original scheduler behavior.
     fn start(&mut self) -> Option<Job> {
+        self.start_for(hdd::WorkerPolicy::Any)
+    }
+
+    /// Starts the next eligible request of the least virtual-time queue.
+    /// Hydra Soft mode keeps ordinary HDD misses on worker 0, lets worker 1
+    /// also serve urgent collision/road requests, and leaves other workers
+    /// available for SSD, memory and decoded-cache hits.
+    fn start_for(&mut self, policy: hdd::WorkerPolicy) -> Option<Job> {
         if let Some(blocked) = self.blocked {
-            let still_front = self
+            let still_queued = self
                 .lanes
                 .get(&blocked.lane)
-                .and_then(|l| l.reads.front())
-                .is_some_and(|(seq, ..)| *seq == blocked.seq);
-            if !still_front {
+                .is_some_and(|lane| lane.reads.iter().any(|(seq, ..)| *seq == blocked.seq));
+            if !still_queued {
                 self.blocked = None;
             }
         }
@@ -658,20 +723,20 @@ impl Lanes {
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
-        let (_, winner_id, winner_seq, winner_staging) = self
+        let (_, winner_id, winner_seq, winner_index, winner_staging) = self
             .lanes
             .iter()
-            .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
+            .filter_map(|(&id, lane)| {
+                let (index, seq, bytes) = eligible_candidate(lane, policy)?;
+                Some((key(lane, seq), id, seq, index, bytes))
             })
-            .min_by_key(|&(k, _, _, _)| k)?;
+            .min_by_key(|&(k, _, _, _, _)| k)?;
 
-        let id = if fits(winner_staging) {
+        let (id, read_index) = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
                 self.blocked = None;
             }
-            winner_id
+            (winner_id, winner_index)
         } else {
             // Preserve accumulated bypasses if another blocked leader takes
             // over while `staged > 0` so alternating leaders cannot starve.
@@ -688,15 +753,14 @@ impl Lanes {
                 stats::refused();
                 return None;
             }
-            let Some(bypass_id) = self
+            let Some((_, bypass_id, bypass_index)) = self
                 .lanes
                 .iter()
-                .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                .filter_map(|(&id, lane)| {
+                    let (index, seq, bytes) = eligible_candidate(lane, policy)?;
+                    fits(bytes).then_some((key(lane, seq), id, index))
                 })
-                .min_by_key(|&(k, _)| k)
-                .map(|(_, id)| id)
+                .min_by_key(|&(k, _, _)| k)
             else {
                 self.starved = true;
                 stats::refused();
@@ -705,11 +769,11 @@ impl Lanes {
             if let Some(blocked) = &mut self.blocked {
                 blocked.bypasses += 1;
             }
-            bypass_id
+            (bypass_id, bypass_index)
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (seq, request, queued, into) = lane.reads.remove(read_index)?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -1475,7 +1539,12 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        let read = if entry.hdd.is_hdd() {
+            hdd::read_step(file, &entry.hdd, &mut out[done..], request.offset + done as u64)
+        } else {
+            file.seek_read(&mut out[done..], request.offset + done as u64)
+        };
+        match read {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             // Windows out of a kernel resource for the moment (seen on PCs

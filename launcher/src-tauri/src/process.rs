@@ -251,6 +251,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_OWNED",
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
+    "LARP_TITLE_AFFINITY",
     "LARP_LAZY_PIPELINES",
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
@@ -447,6 +448,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             "LARP_SUBRENDER_WORKERS",
             launch.subrender_workers.to_string(),
         )
+        .env("LARP_TITLE_AFFINITY", &launch.title_affinity)
         .env(
             "LARP_LAZY_PIPELINES",
             if launch.lazy_pipelines { "1" } else { "0" },
@@ -1364,6 +1366,7 @@ mod tests {
         launch.mip_bias = Some(-0.5);
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
+        launch.title_affinity = "keep".into();
         fs::create_dir_all(root.join("shader-replace")).unwrap();
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
@@ -1372,9 +1375,17 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_KEPT_MIPS_MB", "LARP_DSTORAGE_CACHE_GB"] {
+        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_KEPT_MIPS_MB", "LARP_DSTORAGE_CACHE_GB", "LARP_TITLE_AFFINITY"] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
+        assert_eq!(
+            child.get_envs().find(|(key, _)| key == "LARP_TITLE_AFFINITY").and_then(|(_, value)| value).unwrap().to_string_lossy(),
+            "keep"
+        );
+        assert_eq!(
+            child.get_envs().find(|(key, _)| key == "LARP_DSTORAGE_CACHE_GB").and_then(|(_, value)| value).unwrap().to_string_lossy(),
+            "4"
+        );
         for key in &set {
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
         }

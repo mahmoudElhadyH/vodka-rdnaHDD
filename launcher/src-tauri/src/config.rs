@@ -53,6 +53,7 @@ pub struct LaunchOptions {
     pub rt: String,
     pub mip_bias: Option<f32>,
     pub subrender_workers: u8,
+    pub title_affinity: String,
     pub lazy_pipelines: bool,
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
@@ -88,6 +89,7 @@ impl Default for LaunchOptions {
             rt: "hardware".into(),
             mip_bias: None,
             subrender_workers: 8,
+            title_affinity: "fast".into(),
             lazy_pipelines: false,
             perf_overlay: false,
             hide_pipeline_banner: false,
@@ -102,7 +104,7 @@ impl Default for LaunchOptions {
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
-            dstorage_cache_gb: None,
+            dstorage_cache_gb: Some(20),
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
         }
@@ -236,6 +238,12 @@ impl Config {
                     config.launch.subrender_workers = clamped;
                     dirty = true;
                 }
+                // Older launcher-config.json files stored the automatic cap
+                // as null; migrate that to the current 20 GiB default.
+                if config.launch.dstorage_cache_gb.is_none() {
+                    config.launch.dstorage_cache_gb = Some(20);
+                    dirty = true;
+                }
                 if config.launch.rt != "hardware" {
                     config.launch.rt = "hardware".into();
                     dirty = true;
@@ -330,6 +338,10 @@ impl Config {
         ensure!(
             (5..=8).contains(&options.subrender_workers),
             "Subrender workers must be between 5 and 8"
+        );
+        ensure!(
+            matches!(options.title_affinity.as_str(), "fast" | "keep"),
+            "Choose a supported subrender affinity mode"
         );
         for (label, value) in [
             ("Stream budget", options.stream_budget),
@@ -516,6 +528,35 @@ mod tests {
             config.validate().unwrap_err().to_string(),
             "Choose a supported DLSS INT8 mode"
         );
+    }
+
+    #[test]
+    fn subrender_affinity_defaults_to_fast_and_validates_modes() {
+        let mut config: Config = serde_json::from_str(r#"{"launch": {}}"#).unwrap();
+        assert_eq!(config.launch.subrender_workers, 8);
+        assert_eq!(config.launch.title_affinity, "fast");
+        assert_eq!(config.launch.dstorage_cache_gb, Some(20));
+        config.validate().unwrap();
+
+        config.launch.title_affinity = "keep".into();
+        config.validate().unwrap();
+        config.launch.title_affinity = "unsupported".into();
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "Choose a supported subrender affinity mode"
+        );
+    }
+
+    #[test]
+    fn migrates_null_dstorage_cache_to_20_gib() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            r#"{"launch": {"dstorageCacheGb": null}}"#,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.launch.dstorage_cache_gb, Some(20));
     }
 
     #[test]

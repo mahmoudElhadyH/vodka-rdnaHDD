@@ -1900,7 +1900,16 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
+    if larp_gpu::stream_prefetch::camera_sample_due()
+        && let Some(view) = camera()
+    {
+        larp_gpu::stream_prefetch::note_camera_pose([
+            view.matrix[3][0],
+            view.matrix[3][1],
+            view.matrix[3][2],
+        ]);
+    }
+    let x = d2 * scale * larp_gpu::stream_prefetch::texture_distance_scale();
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
         0
