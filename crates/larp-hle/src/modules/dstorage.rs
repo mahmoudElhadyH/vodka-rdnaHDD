@@ -36,6 +36,7 @@ use larp_gpu::mips::Destination;
 
 mod stats;
 mod store;
+mod hdd;
 
 use stats::{Phase, Served, Stamp};
 
@@ -1471,22 +1472,40 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let file = owned.as_ref().unwrap_or(&entry.file);
     let mut done = 0;
     let mut waited = 0;
-    let result = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            // Windows out of a kernel resource for the moment (seen on PCs
-            // short of memory as hundreds of failed reads, then the title's
-            // assertion): wait and read again, for about two seconds at most.
-            Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
-                retried(&error);
-                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
-                waited += 1;
+    let result = if hdd::enabled() {
+        // The DirectStorage file object is reference-held for the whole job,
+        // so its address is a stable per-open-file key for the bounded cache.
+        let file_id = request.source as usize as u64;
+        hdd::read_at(file_id, 1, request.offset, out, |buf, at| {
+            let mut local_done = 0;
+            while local_done < buf.len() {
+                match file.seek_read(&mut buf[local_done..], at + local_done as u64) {
+                    Ok(0) => return if local_done == 0 { Ok(0) } else { Ok(local_done) },
+                    Ok(n) => local_done += n,
+                    Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
+                        retried(&error);
+                        std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                        waited += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            Err(error) => break Err(from_win32(&error)),
+            Ok(local_done)
+        }).map_err(|error| from_win32(&error))
+    } else {
+        loop {
+            if done == out.len() { break Ok(()); }
+            match file.seek_read(&mut out[done..], request.offset + done as u64) {
+                Ok(0) => break Err(END_OF_FILE),
+                Ok(n) => done += n,
+                // Retry transient Windows resource exhaustion instead of failing a streaming batch.
+                Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
+                    retried(&error);
+                    std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                    waited += 1;
+                }
+                Err(error) => break Err(from_win32(&error)),
+            }
         }
     };
     if let Some(reader) = owned {
