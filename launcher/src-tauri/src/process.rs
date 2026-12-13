@@ -315,6 +315,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
         .env("LARP_CACHE_DIR", &paths.cache_dir);
+    // Full HDD mode auto-detects spinning disks, keeps SSD installs on the
+    // stock read path, and enables the persistent raw cache only when the
+    // configured cache directory is confirmed to be on an SSD. An inherited
+    // value remains an explicit user override.
+    if std::env::var_os("LARP_DSTORAGE_HDD").is_none() {
+        child.env("LARP_DSTORAGE_HDD", "full");
+    }
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
         if !paths.shader_replace.is_dir() {
             anyhow::bail!(
