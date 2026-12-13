@@ -146,21 +146,27 @@ pub(crate) fn enabled(is_hdd: bool) -> bool {
 /// Direct I/O is used only for detected HDDs in full mode. A failed open or
 /// read falls back to the ordinary buffered handle for that file.
 pub(crate) fn direct_io_enabled(is_hdd: bool) -> bool {
-    is_hdd
-        && matches!(mode(), Mode::Full)
-        && !std::env::var("LARP_DSTORAGE_DIRECT_IO")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    if !is_hdd {
+        return false;
+    }
+    match std::env::var("LARP_DSTORAGE_DIRECT_IO").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true") => true,
+        _ => matches!(mode(), Mode::Full),
+    }
 }
 
 pub(crate) fn raw_cache_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        CACHE_ON_SSD.load(Ordering::Acquire)
-            && (matches!(mode(), Mode::Full)
-                || std::env::var("LARP_DSTORAGE_RAW_CACHE")
-                    .ok()
-                    .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true")))
+        if !CACHE_ON_SSD.load(Ordering::Acquire) {
+            return false;
+        }
+        match std::env::var("LARP_DSTORAGE_RAW_CACHE").ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "false") => false,
+            Some("1" | "on" | "true") => true,
+            _ => matches!(mode(), Mode::Full),
+        }
     })
 }
 
