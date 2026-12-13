@@ -290,13 +290,14 @@ struct File {
 impl File {
     fn new(file: std::fs::File, id: Option<store::FileId>, name: &str) -> Self {
         static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+        let is_hdd = hdd::file_is_hdd(&file).unwrap_or(false);
         Self {
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed).max(1),
             name: name.to_lowercase().into_boxed_str(),
-            is_hdd: hdd::file_is_hdd(&file).unwrap_or(false),
+            is_hdd,
             id,
         }
     }
