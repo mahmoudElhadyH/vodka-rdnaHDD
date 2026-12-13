@@ -267,6 +267,8 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_SUBRENDER_WORKERS=8` | Use eight title recording threads instead of the built-in five (supported range: 6–8). |
 | `LARP_TITLE_AFFINITY=keep` | Keep the executable's original five-processor affinity mask; the launcher defaults to `fast`. |
 | `LARP_DSTORAGE_CACHE_GB=20` | Change the persistent cache cap for file-backed BCPack decode results (20 GiB by default). |
+| `LARP_DSTORAGE_PRIO_HDD=off` | Disable automatic HDD detection, C-LOOK read scheduling, 512 KiB preemption and bounded read-ahead. Auto mode is enabled by default; `force` is for testing only. |
+| `LARP_STREAM_PREFETCH=0` | Disable camera-velocity texture lookahead. It expands texture streaming only while RAM, VRAM and the game's Streaming Pool have safe headroom. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |

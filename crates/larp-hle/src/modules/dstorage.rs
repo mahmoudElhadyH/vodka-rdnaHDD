@@ -34,6 +34,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod hdd;
 mod stats;
 mod store;
 
@@ -157,7 +158,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id));
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File::new(file, id, &name),
+    );
     put(out, file)
 }
 
@@ -278,15 +282,19 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// Physical HDD detection and per-file request priority for Soft HDD mode.
+    hdd: hdd::FileInfo,
 }
 
 impl File {
-    fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
+    fn new(file: std::fs::File, id: Option<store::FileId>, path: &str) -> Self {
+        let hdd = hdd::FileInfo::new(&file, path);
         Self {
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id,
+            hdd,
         }
     }
 
@@ -1475,7 +1483,12 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        let read = if entry.hdd.is_hdd() {
+            hdd::read_step(file, &entry.hdd, &mut out[done..], request.offset + done as u64)
+        } else {
+            file.seek_read(&mut out[done..], request.offset + done as u64)
+        };
+        match read {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             // Windows out of a kernel resource for the moment (seen on PCs
