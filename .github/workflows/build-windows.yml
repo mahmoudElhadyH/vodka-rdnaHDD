@@ -2,7 +2,7 @@ name: Windows portable build
 
 on:
   push:
-    branches: [hydra-streaming-port]
+    branches: [hydra-streaming-port, hydra-full-port]
   workflow_dispatch:
 
 permissions:
