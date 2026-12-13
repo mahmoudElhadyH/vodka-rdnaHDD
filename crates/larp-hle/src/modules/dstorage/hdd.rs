@@ -1083,4 +1083,3 @@ mod tests {
         assert_eq!(s.waiters[winner].id, 2);
     }
 }
-

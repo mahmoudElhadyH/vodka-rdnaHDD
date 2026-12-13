@@ -322,4 +322,3 @@ mod on {
         super::super::hdd::report();
     }
 }
-

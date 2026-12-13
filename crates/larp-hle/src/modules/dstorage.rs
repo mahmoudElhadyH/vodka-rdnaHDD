@@ -2171,4 +2171,3 @@ mod queue_tests {
         lanes.finish(&resumed, Ok(()));
     }
 }
-

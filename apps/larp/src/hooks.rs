@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 36451)
-Total output lines: 3474
-
 //! Hooks in the title's own code, placed before it runs: the table for
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
@@ -1397,7 +1394,599 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
     const WITHOUT: &str =
         "threads that record may rewrite a shared table of views while another reads it";
     let Some(tables) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.global_tables) else {
-        tracing::warn!("hook: none for this build (global tables): …6451 tokens truncated…reset's callback that sets the sizes, as it was.
+        tracing::warn!("hook: none for this build (global tables): {WITHOUT}");
+        return;
+    };
+    GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
+    GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
+    let binds = [
+        (
+            "desc_global_table_bind_gfx_q",
+            global_table_bound_gfx as *const () as usize,
+        ),
+        (
+            "desc_global_table_bind_compute_q",
+            global_table_bound_compute as *const () as usize,
+        ),
+    ];
+    for (((name, hook), f), original) in binds
+        .into_iter()
+        .zip(&tables.binds)
+        .zip(&GLOBAL_TABLE_BINDS)
+    {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) }
+        {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (global tables)", f.rva),
+            Err(e) => tracing::warn!(
+                "hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)",
+                f.rva
+            ),
+        }
+    }
+}
+
+/// The two fill functions as they were (graphics, async compute).
+static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// In place of a descriptor table fill `fn(binding block, layout, table)`:
+/// the function fills the table, then the layer is told the table and its
+/// layout, for the bind that follows on this thread
+/// (`larp_gpu::tablefill`).
+fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
+    // SAFETY: the function as it was, three integer arguments; it returns
+    // nothing, and `rax` is passed back as it comes.
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
+    let result = original(block, layout, table);
+    larp_hle::tablefill::filled(table, layout);
+    result
+}
+
+extern "system" fn table_filled_gfx(block: u64, layout: u64, table: u64) -> u64 {
+    table_filled::<0>(block, layout, table)
+}
+
+extern "system" fn table_filled_compute(block: u64, layout: u64, table: u64) -> u64 {
+    table_filled::<1>(block, layout, table)
+}
+
+/// Detours the two functions that fill a transient descriptor table in the
+/// image at `base`, and places the title's array of persistent tables, so
+/// that the layer is told what each table a draw binds holds. Without them
+/// (another build, or a detour not placed) no transient table is described
+/// and every draw or dispatch that reads one is dropped: the layer has no
+/// other way to a table's contents. Call before the title runs.
+pub fn descriptor_tables(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str =
+        "every draw or dispatch that reads a transient descriptor table is dropped";
+    let Some(tables) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.descriptor_tables) else {
+        tracing::error!("hook: none for this build (descriptor table fills): {WITHOUT}");
+        return;
+    };
+    larp_hle::tablefill::persistent_tables(
+        base + tables.objects,
+        tables.count,
+        base + tables.made,
+        tables.layout_at,
+        tables.table_at,
+    );
+    let fills = [
+        (
+            "descriptor_table_fill",
+            table_filled_gfx as *const () as usize,
+        ),
+        (
+            "cctx_descriptor_table_fill_impl",
+            table_filled_compute as *const () as usize,
+        ),
+    ];
+    for (((name, hook), f), original) in fills.into_iter().zip(&tables.fills).zip(&TABLE_FILLS) {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) }
+        {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (descriptor tables)", f.rva),
+            Err(e) => tracing::error!(
+                "hook: {name} at title+{:#x} not placed: {e}; {WITHOUT}",
+                f.rva
+            ),
+        }
+    }
+}
+
+/// The title's functions as they were, for the write-combined heap's
+/// detours below.
+#[cfg(feature = "diagnostics")]
+static RING_LOCK: AtomicUsize = AtomicUsize::new(0);
+static TEX_UNLOCK: AtomicUsize = AtomicUsize::new(0);
+static RELEASE_PARTS: AtomicUsize = AtomicUsize::new(0);
+static RING_FILL: AtomicUsize = AtomicUsize::new(0);
+static BUFFER_RELEASE: AtomicUsize = AtomicUsize::new(0);
+/// The functions that make rings whose members are taken, as they were.
+static TAKEN_RINGS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+/// The functions that make rings whose members are buffer objects, as they
+/// were.
+static OBJECT_RINGS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
+/// The open-lock diagnostic's rings: where their globals are, and their
+/// offsets in the image (their names).
+#[cfg(feature = "diagnostics")]
+static WATCHED_RINGS: [(AtomicUsize, AtomicUsize); 2] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 2];
+
+/// A title buffer's fields the write-combined heap's events need, as
+/// `larp_game::hooks::WcHeapWrites` lays them out, and its bind flags
+/// (+0xE, two bytes) for the diagnostics.
+///
+/// # Safety
+/// `resource` is a resource object the title passed to one of its
+/// functions, alive for the call.
+pub(crate) unsafe fn resource_at(resource: *const u8) -> larp_hle::wcheap::Resource {
+    // SAFETY: by the contract, the object's header.
+    unsafe {
+        let count = resource.add(8).cast::<u32>().read_unaligned() as usize;
+        let stride = (resource.add(0xC).cast::<u16>().read_unaligned() & 0xFFF) as usize;
+        larp_hle::wcheap::Resource {
+            mem_flags: resource.add(0x10).cast::<u16>().read_unaligned(),
+            bind: resource.add(0xE).cast::<u16>().read_unaligned(),
+            memory: resource.add(0x18).cast::<u64>().read_unaligned() as usize,
+            len: count * stride,
+        }
+    }
+}
+
+/// A title lock as it is now (`rage_tex_lock`).
+///
+/// # Safety
+/// `lock` is a lock the title passed to one of its functions, alive for
+/// the call; its resource, if not null, is alive too.
+pub(crate) unsafe fn lock_at(lock: *const u8) -> larp_hle::wcheap::Lock {
+    // SAFETY: by the contract, the lock's 64 bytes and its resource.
+    unsafe {
+        let resource = lock.add(0x30).cast::<u64>().read_unaligned() as *const u8;
+        larp_hle::wcheap::Lock {
+            ptr: lock.cast::<u64>().read_unaligned() as usize,
+            size: lock.add(0x18).cast::<u32>().read_unaligned() as usize,
+            mode: lock.add(0x3C).read(),
+            resource: (!resource.is_null()).then(|| resource_at(resource)),
+        }
+    }
+}
+
+/// In place of `gbuf_ring_lock_write(ring, lock) -> bool` (diagnostics
+/// builds): the function (which ends in `tex_lock`, told above), then a
+/// lock of a watched ring is told to the open-lock diagnostic.
+#[cfg(feature = "diagnostics")]
+extern "system" fn ring_locked(ring: usize, lock: *mut u8) -> u64 {
+    // SAFETY: as above, two arguments.
+    let original: extern "system" fn(usize, *mut u8) -> u64 =
+        unsafe { std::mem::transmute(RING_LOCK.load(Ordering::Acquire)) };
+    let result = original(ring, lock);
+    if result & 0xff != 0 {
+        watched_ring_locked(ring, lock);
+    }
+    result
+}
+
+/// A ring lock that succeeded, if the ring is one the open-lock
+/// diagnostic watches: its member locked, its members and its counter.
+#[cfg(feature = "diagnostics")]
+fn watched_ring_locked(ring: usize, lock: *const u8) {
+    for (global, name) in &WATCHED_RINGS {
+        let global = global.load(Ordering::Relaxed);
+        // SAFETY: the title's global, eight bytes in its mapped image.
+        if global == 0 || unsafe { (global as *const usize).read_volatile() } != ring {
+            continue;
+        }
+        // SAFETY: the ring the title locked and the lock it passed, alive
+        // for this call (`rage_gpu_buffer_ring`: members +0, flags +0x18,
+        // counter +0x20; the lock's resource +0x30; a member's memory
+        // +0x18).
+        unsafe {
+            let ring_at = ring as *const u8;
+            let count: u8 = if ring_at.add(0x18).cast::<u32>().read_unaligned() & 2 != 0 {
+                3
+            } else {
+                2
+            };
+            let resource = lock.add(0x30).cast::<usize>().read_unaligned();
+            let mut members = [0usize; 3];
+            let mut member = None;
+            for i in 0..count as usize {
+                let buffer = ring_at.add(8 * i).cast::<usize>().read_unaligned();
+                if buffer != 0 {
+                    members[i] = (buffer as *const u8)
+                        .add(0x18)
+                        .cast::<usize>()
+                        .read_unaligned();
+                }
+                if buffer == resource {
+                    member = Some(i as u8);
+                }
+            }
+            let counter = ring_at.add(0x20).cast::<u64>().read_unaligned();
+            larp_hle::wcheap::watched_ring_locked(
+                name.load(Ordering::Relaxed),
+                ring,
+                member,
+                members,
+                count,
+                counter,
+            );
+        }
+        return;
+    }
+}
+
+/// In place of `tex_unlock(lock)`: the end of the write window is told,
+/// then the function runs with the lock's mode left for the Unmap it makes
+/// (the texture events take it there: `tex_lock` never passes the mode to
+/// the API), and the mode is taken back after it.
+extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
+    // SAFETY: as above, one argument; `rax` is passed back as it comes.
+    let original: extern "system" fn(*mut u8) -> u64 =
+        unsafe { std::mem::transmute(TEX_UNLOCK.load(Ordering::Acquire)) };
+    // SAFETY: the lock the title passed, alive for this call.
+    let l = unsafe { lock_at(lock) };
+    larp_hle::wcheap::unlocking(l);
+    larp_hle::texevents::unlocking(Some(l.mode));
+    let result = original(lock);
+    larp_hle::texevents::unlocking(None);
+    result
+}
+
+/// In place of `gbuf_release(buffer)`: a buffer on borrowed memory is told
+/// released (one that owns its memory is told by `gbuf_release_parts`,
+/// which this calls) and a buffer over streamed memory ended, its piece
+/// with it (`larp_gpu::pieces`: this is where the title ends a buffer
+/// object's resource, from every class's destructor and for an object it
+/// makes again); then the function runs.
+extern "system" fn buffer_released(buffer: *const u8) -> u64 {
+    // SAFETY: as above, one argument; `rax` passed back.
+    let original: extern "system" fn(*const u8) -> u64 =
+        unsafe { std::mem::transmute(BUFFER_RELEASE.load(Ordering::Acquire)) };
+    // SAFETY: the buffer the title passed, alive for this call.
+    let resource = unsafe { resource_at(buffer) };
+    larp_hle::pieces::ended(buffer as usize, resource.memory);
+    larp_hle::wcheap::buffer_releasing(resource);
+    original(buffer)
+}
+
+/// In place of `gbuf_ring_fill(ring, flags, factory) -> bool`: the buffers
+/// created while it runs on this thread are ring members.
+extern "system" fn ring_filled(ring: *mut u8, flags: u32, factory: *const u8) -> u64 {
+    // SAFETY: as above, three arguments; `rax` passed back.
+    let original: extern "system" fn(*mut u8, u32, *const u8) -> u64 =
+        unsafe { std::mem::transmute(RING_FILL.load(Ordering::Acquire)) };
+    larp_hle::wcheap::ring_filling(true);
+    let result = original(ring, flags, factory);
+    larp_hle::wcheap::ring_filling(false);
+    result
+}
+
+/// In place of function `N` of those that make rings whose members are
+/// taken (at most three arguments; the four argument registers are passed
+/// as found): the ring members made while it runs on this thread are the
+/// GPU's.
+extern "system" fn taken_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: the function as it was; `rax` passed back.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(TAKEN_RINGS[N].load(Ordering::Acquire)) };
+    larp_hle::wcheap::taken_rings_making(true);
+    let result = original(a, b, c, d);
+    larp_hle::wcheap::taken_rings_making(false);
+    result
+}
+
+/// In place of function `N` of those that make rings whose members are
+/// buffer objects despite their bind (at most three arguments; the four
+/// argument registers are passed as found): the ring members made while it
+/// runs on this thread are in the CPU-written class.
+extern "system" fn object_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: the function as it was; `rax` passed back.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(OBJECT_RINGS[N].load(Ordering::Acquire)) };
+    larp_hle::wcheap::object_rings_making(true);
+    let result = original(a, b, c, d);
+    larp_hle::wcheap::object_rings_making(false);
+    result
+}
+
+/// In place of `gbuf_release_parts(parts)`: the buffer's memory is told
+/// released, then the function gives it back.
+extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
+    // SAFETY: as above, one argument; `rax` passed back.
+    let original: extern "system" fn(*const u8) -> u64 =
+        unsafe { std::mem::transmute(RELEASE_PARTS.load(Ordering::Acquire)) };
+    // SAFETY: the parts record the title passed, alive for this call.
+    let (memory, cpu_kind) = unsafe {
+        (
+            parts.add(0x18).cast::<u64>().read_unaligned() as usize,
+            parts.add(0x10).read(),
+        )
+    };
+    larp_hle::wcheap::released(memory, cpu_kind);
+    original(parts)
+}
+
+/// Detours the write-combined heap's write windows (`gbuf_ring_lock_write`,
+/// `tex_unlock`) and its buffers' release in the image at `base`, if it is
+/// a build we have them for, and has the replacements of `tex_lock` and
+/// `gbuf_create_resource` tell their events (`crate::pieces`): what they
+/// say makes buffers there final for the host copies
+/// (`larp_gpu::wcheap`). Call before the title runs.
+pub fn wcheap_final(blake3_hex: &str, base: usize) {
+    let Some(writes) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.wcheap) else {
+        tracing::warn!(
+            "hook: none for this build (write-combined heap): nothing in the write-combined heap is final"
+        );
+        return;
+    };
+    // The ends first: the release (without it a range would stay final
+    // over memory handed to another owner), the unlock, then the lock's
+    // event and the ring fill, then the creation's event. A failure leaves
+    // the rest unplaced, and what is placed makes nothing final without
+    // what follows it. The ring fill goes before the creation's event:
+    // without it a ring member could not be told apart from a buffer the GPU
+    // is given, and no creation is seen.
+    let detours = [
+        (
+            "gbuf_release_parts",
+            &writes.release,
+            buffer_parts_released as *const () as usize,
+            &RELEASE_PARTS,
+        ),
+        (
+            "tex_unlock",
+            &writes.unlock,
+            tex_unlocking as *const () as usize,
+            &TEX_UNLOCK,
+        ),
+        (
+            "gbuf_ring_fill",
+            &writes.ring_fill,
+            ring_filled as *const () as usize,
+            &RING_FILL,
+        ),
+    ];
+    for (i, (name, f, hook, original)) in detours.into_iter().enumerate() {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) }
+        {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (write-combined heap)", f.rva),
+            Err(e) => {
+                tracing::warn!(
+                    "hook: {name} at title+{:#x} not placed: {e}; the hooks after it are not placed \
+                     (write-combined heap)",
+                    f.rva
+                );
+                if i == 2 {
+                    crate::pieces::wcheap_hooked(false);
+                }
+                return;
+            }
+        }
+    }
+    crate::pieces::wcheap_hooked(true);
+    // The rings whose members are taken: without a hook its rings'
+    // members are mirrored ring members, as every other ring's.
+    let hooks = [
+        taken_rings_made::<0> as *const () as usize,
+        taken_rings_made::<1> as *const () as usize,
+        taken_rings_made::<2> as *const () as usize,
+        taken_rings_made::<3> as *const () as usize,
+    ];
+    for ((f, hook), original) in writes.taken_rings.iter().zip(hooks).zip(&TAKEN_RINGS) {
+        // SAFETY: as above.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) }
+        {
+            Ok(()) => tracing::debug!(
+                "hook: a creation of taken rings at title+{:#x} (write-combined heap)",
+                f.rva
+            ),
+            Err(e) => tracing::warn!(
+                "hook: a creation of taken rings at title+{:#x} not placed: {e}; its rings' members are \
+                 mirrored (write-combined heap)",
+                f.rva
+            ),
+        }
+    }
+    // The rings whose members are buffer objects: without a hook its rings'
+    // members are mirrored ring members, as every other ring's with a
+    // copy-destination bind.
+    let hooks = [object_rings_made::<0> as *const () as usize];
+    for ((f, hook), original) in writes.object_rings.iter().zip(hooks).zip(&OBJECT_RINGS) {
+        // SAFETY: as above.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) }
+        {
+            Ok(()) => tracing::debug!(
+                "hook: a creation of object rings at title+{:#x} (write-combined heap)",
+                f.rva
+            ),
+            Err(e) => tracing::warn!(
+                "hook: a creation of object rings at title+{:#x} not placed: {e}; its rings' members are \
+                 mirrored (write-combined heap)",
+                f.rva
+            ),
+        }
+    }
+    // The open-lock diagnostic's rings and its detour of the ring lock.
+    #[cfg(feature = "diagnostics")]
+    {
+        let watched = &writes.watched_rings;
+        for ((global, name), &rva) in WATCHED_RINGS.iter().zip(watched.rings) {
+            global.store(base + rva, Ordering::Relaxed);
+            name.store(rva, Ordering::Relaxed);
+        }
+        larp_hle::wcheap::watch_rings(larp_hle::wcheap::RingWatch {
+            tls_index: larp_loader::title_tls_index(),
+            flags_at: watched.thread_flags,
+            flags_mask: watched.thread_mask,
+            live_counter: base + watched.live_counter,
+            snapshot_counter: base + watched.snapshot_counter,
+        });
+        let f = &writes.ring_lock;
+        let hook = ring_locked as *const () as usize;
+        // SAFETY: as above.
+        match unsafe {
+            larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &RING_LOCK)
+        } {
+            Ok(()) => tracing::debug!(
+                "hook: gbuf_ring_lock_write at title+{:#x} (write-combined heap, diagnostics)",
+                f.rva
+            ),
+            Err(e) => tracing::debug!(
+                "hook: gbuf_ring_lock_write at title+{:#x} not placed: {e}; the watched rings' line is empty \
+                 (write-combined heap, diagnostics)",
+                f.rva
+            ),
+        }
+    }
+    // The release of a buffer on borrowed memory: without it no such
+    // buffer is registered (`larp_gpu::wcheap::created_borrowed`), and
+    // a piece ends only when its object is made again or the allocator
+    // takes its memory back (so too where a failure above left this
+    // unplaced).
+    let f = &writes.buffer_release;
+    let hook = buffer_released as *const () as usize;
+    // SAFETY: as above.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &BUFFER_RELEASE)
+    } {
+        Ok(()) => {
+            larp_hle::wcheap::borrowed_releases_seen();
+            tracing::debug!(
+                "hook: gbuf_release at title+{:#x} (write-combined heap; a piece's end)",
+                f.rva
+            );
+        }
+        Err(e) => tracing::warn!(
+            "hook: gbuf_release at title+{:#x} not placed: {e}; no buffer on borrowed memory is registered \
+             (write-combined heap), and no piece ends with its buffer object",
+            f.rva
+        ),
+    }
+}
+
+/// The title's upscaler pick as it was, and where its caps are.
+static PICK_MODE: AtomicUsize = AtomicUsize::new(0);
+static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `frame_upscaler_pick_mode() -> u32`: the function itself,
+/// then where it picked the title's own upscaler (6) on a device that is
+/// not a Series S, FidelityFX (7) under the same condition on the caps as
+/// its Series S branch (0x40), read after the call (it fills them on first
+/// use), while the settings have DLSS or FSR as the title last took them
+/// (`larp_gpu::dlss` `answers`). FidelityFX is then answered by that.
+/// Conversely, when the title picks 7 (Series S's `FFX_FSR4`) while neither
+/// DLSS nor FSR is answering, fall back to 6 (native TAAU) so unsupported
+/// Xbox FSR4 ACO shaders do not fail or stall pipeline compilation.
+extern "system" fn upscaler_mode_picked() -> u32 {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, which takes nothing and returns the mode in eax.
+    let original: extern "system" fn() -> u32 =
+        unsafe { std::mem::transmute(PICK_MODE.load(Ordering::Acquire)) };
+    let picked = original();
+    // SAFETY: the title's global, a byte in its mapped image.
+    let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
+    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() {
+        7
+    } else if picked == 7 && !larp_hle::dlss::answers() {
+        6
+    } else {
+        picked
+    };
+    larp_hle::dlss::mode_picked(picked, answered);
+    answered
+}
+
+/// The title's viewport records, as addresses ([`camera_source`]).
+static VIEWPORTS: std::sync::OnceLock<(larp_game::hooks::Viewports, usize, u32)> =
+    std::sync::OnceLock::new();
+
+/// The calling thread's block of the title's static thread-local data.
+/// The title's code reads it as slot 0 of the thread's TLS array (it was
+/// built as the process's executable); the loader maps the title as a
+/// library with a TLS index of its own and redirects those loads
+/// (`larp_loader::title_tls_index`), so code of ours that does what a
+/// title function does takes the block from that index. Slot 0 is another
+/// module's block: a write at a title offset there lands past its end, in
+/// whatever the heap put behind it.
+pub(crate) fn title_tls_block() -> usize {
+    let array: usize;
+    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+    };
+    let index = larp_loader::title_tls_index().unwrap_or(0) as usize;
+    // SAFETY: the array has a slot for every TLS index of the process.
+    unsafe { ((array + index * 8) as *const usize).read() }
+}
+
+/// The camera of the frame the calling thread draws, from the title's
+/// viewport record: the one `pass_postfx_chain_q` takes its upscaler's
+/// planes and field of view from, picked as it picks it (by the thread's
+/// flags). For frame generation (`larp_gpu::dlssfg`), which checks it
+/// against the dispatch.
+fn camera() -> Option<larp_hle::dlssfg::Camera> {
+    let (v, base, tls_index) = VIEWPORTS.get()?;
+    let array: usize;
+    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+    };
+    if array == 0 {
+        return None;
+    }
+    // SAFETY: the thread's TLS array and, if the thread has one, the
+    // title's static block in it (the dispatch is recorded by a thread of
+    // the title's); the title's globals in its mapped image, the index
+    // bounded so that the record read is inside it.
+    unsafe {
+        let block = ((array + 8 * *tls_index as usize) as *const usize).read();
+        if block == 0 {
+            return None;
+        }
+        let flags = ((block + v.thread_flags) as *const u32).read_unaligned();
+        let index = ((base + v.index[usize::from(flags & v.thread_mask != 0)]) as *const i32)
+            .read_volatile();
+        if !(0..16).contains(&index) {
+            return None;
+        }
+        let record = base + v.table + index as usize * v.record;
+        let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
+        let [near, far, fov_degrees, aspect] =
+            ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        Some(larp_hle::dlssfg::Camera {
+            matrix,
+            near,
+            far,
+            fov_degrees,
+            aspect,
+        })
+    }
+}
+
+/// Gives frame generation the title's camera, if this build's viewport
+/// records are known; false if not. Call before the title runs.
+pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
+    let Some(viewports) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports) else {
+        return false;
+    };
+    let Some(tls_index) = larp_loader::title_tls_index() else {
+        return false;
+    };
+    let _ = VIEWPORTS.set((viewports, base, tls_index));
+    larp_hle::dlssfg::set_camera_source(camera);
+    true
+}
+
+/// The FidelityFX object's render size as it was.
+static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// The frame reset's callback that sets the sizes, as it was.
 static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_reset_cb_output_render_size()`: what the settings ask
@@ -2882,4 +3471,3 @@ mod backbuffer_budget_tests {
         }
     }
 }
-

@@ -116,4 +116,3 @@ jobs:
             dist/vodka-rdna-win64.zip
             dist/SHA256SUMS.txt
             ${{ runner.temp }}/validation-logs/*.log
-

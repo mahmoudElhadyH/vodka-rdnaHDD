@@ -638,4 +638,3 @@ impl LoaderLock {
         result
     }
 }
-
