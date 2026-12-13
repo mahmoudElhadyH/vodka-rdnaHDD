@@ -60,7 +60,7 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP "MahmoudElhady"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/release/vodka.exe" (Join-Path $stage "vodka.exe")
-          Copy-Item "launcher/src-tauri/target/release/larp_launcher.exe" (Join-Path $stage "MahmoudElhady.exe")
+          Copy-Item "launcher/src-tauri/target/release/larp-launcher.exe" (Join-Path $stage "MahmoudElhady.exe")
           @'
           MahmoudElhady - Windows x64 portable build
 
