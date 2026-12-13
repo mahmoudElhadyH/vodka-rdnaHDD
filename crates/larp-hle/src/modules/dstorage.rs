@@ -1235,9 +1235,13 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let size = request.source_size as usize;
         // Raw SSD cache: small file-backed reads only. The key includes file
         // identity, offset, source/destination sizes and request options.
-        let wanted = (options & MEMORY_SOURCE == 0 && file_is_hdd(request) && hdd::raw_cache_enabled())
-            .then(|| store::wanted(request, file_id(request)))
-            .flatten();
+        let is_hdd = file_is_hdd(request);
+        let wanted = (options & MEMORY_SOURCE == 0
+            && is_hdd
+            && hdd::enabled(is_hdd)
+            && hdd::raw_cache_enabled())
+        .then(|| store::wanted(request, file_id(request)))
+        .flatten();
         if let Some(stored) = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get())) {
             let bytes = stored.bytes();
             if bytes.len() == size {
