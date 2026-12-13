@@ -143,6 +143,16 @@ pub(crate) fn enabled(is_hdd: bool) -> bool {
 /// Enables persistent raw-read caching through the existing bounded store.
 /// The launcher supplies the cache directory; this remains opt-in because
 /// cache placement and available SSD space are machine-specific.
+/// Direct I/O is used only for detected HDDs in full mode. A failed open or
+/// read falls back to the ordinary buffered handle for that file.
+pub(crate) fn direct_io_enabled(is_hdd: bool) -> bool {
+    is_hdd
+        && matches!(mode(), Mode::Full)
+        && !std::env::var("LARP_DSTORAGE_DIRECT_IO")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+}
+
 pub(crate) fn raw_cache_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
