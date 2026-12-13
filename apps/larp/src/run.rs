@@ -14,9 +14,9 @@ pub fn run(
     card_budget: Option<u64>,
     title_args: &[String],
 ) -> Result<()> {
-    use std::sync::Arc;
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+    use std::sync::Arc;
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
@@ -38,7 +38,8 @@ pub fn run(
     let image = larp_loader::load(&prepared, &images)?;
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
-    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
+    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash)
+    {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -101,7 +102,7 @@ pub fn run(
     // The title's Bink exports go through the movie skipper when
     // LARP_SKIP_BINK / LARP_SKIP_INTRO ask for it (bound as before otherwise).
     let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
-    let show =|name: &str, report: BindReport| {
+    let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
             report.hle,
@@ -210,7 +211,9 @@ pub fn run(
                             pick,
                         )
                     } {
-                        Ok(()) => println!("prompts        live auto (KBM / PlayStation / Xbox): hook placed"),
+                        Ok(()) => println!(
+                            "prompts        live auto (KBM / PlayStation / Xbox): hook placed"
+                        ),
                         Err(refused) => println!("prompts        live auto: {refused}"),
                     }
                 }
@@ -263,7 +266,8 @@ pub fn run(
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20))
+        .map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
@@ -310,7 +314,8 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+    let main =
+        unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
@@ -331,19 +336,36 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
     const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
     let imports = [
         (PREBUILD, bvh::prebuild as *const () as usize),
-        ("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::build as *const () as usize),
-        ("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::rehydrate as *const () as usize),
-        ("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@", bvh::copy as *const () as usize),
+        (
+            "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@",
+            bvh::build as *const () as usize,
+        ),
+        (
+            "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@",
+            bvh::rehydrate as *const () as usize,
+        ),
+        (
+            "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@",
+            bvh::copy as *const () as usize,
+        ),
     ];
     // All four first: one missing, or bound to nothing (the prebuild's is called without host
     // ray tracing), leaves every slot as it was.
-    let bound = |symbol: &str| image.bound_import(DLL, symbol).is_some_and(|(_, at)| at != 0);
+    let bound = |symbol: &str| {
+        image
+            .bound_import(DLL, symbol)
+            .is_some_and(|(_, at)| at != 0)
+    };
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| !bound(symbol)) {
-        tracing::warn!("hook: none for the ray-tracing structure builder: no bound import {missing}");
+        tracing::warn!(
+            "hook: none for the ray-tracing structure builder: no bound import {missing}"
+        );
         return Ok(());
     }
     if !crate::hooks::bvh_memory(hash, image.base()) {
-        tracing::warn!("hook: none for the ray-tracing structure builder: its structure memory's functions are not detoured");
+        tracing::warn!(
+            "hook: none for the ray-tracing structure builder: its structure memory's functions are not detoured"
+        );
         return Ok(());
     }
     let mut console_prebuild = 0;
@@ -383,12 +405,21 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
         return Ok(false);
     };
     let imports = [
-        ("ffxCreateContext", dlss::create_context as *const () as usize),
-        ("ffxDestroyContext", dlss::destroy_context as *const () as usize),
+        (
+            "ffxCreateContext",
+            dlss::create_context as *const () as usize,
+        ),
+        (
+            "ffxDestroyContext",
+            dlss::destroy_context as *const () as usize,
+        ),
         ("ffxDispatch", dlss::dispatch as *const () as usize),
         ("ffxQuery", dlss::query as *const () as usize),
     ];
-    if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
+    if let Some((missing, _)) = imports
+        .iter()
+        .find(|(symbol, _)| image.bound_import(DLL, symbol).is_none())
+    {
         not_used(&format!("no import {missing}"));
         return Ok(false);
     }
@@ -447,9 +478,15 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
     // 16-34% reflective-scene GPU regressions (PR #930 A/B). Explicit opt-in
     // remains available via `LARP_TITLE_DENOISERS=0` or `=reflections`.
     let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "0" {
-        ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
+        (
+            "LARP_TITLE_DENOISERS=0",
+            &[build.denoiser_filters, build.denoiser_histories],
+        )
     } else if setting.eq_ignore_ascii_case("reflections") {
-        ("LARP_TITLE_DENOISERS=reflections", &[build.denoiser_filters])
+        (
+            "LARP_TITLE_DENOISERS=reflections",
+            &[build.denoiser_filters],
+        )
     } else {
         ("", &[])
     };
@@ -459,7 +496,11 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
             // SAFETY: checked `expect` bytes inside the mapped title image before title threads start.
             match unsafe { larp_loader::patch(base + p.rva, p.expect, p.write) } {
                 Ok(()) => patched += 1,
-                Err(e) => tracing::warn!(patch = p.name, rva = format_args!("{:#x}", p.rva), "{why}: denoiser patch skipped: {e}"),
+                Err(e) => tracing::warn!(
+                    patch = p.name,
+                    rva = format_args!("{:#x}", p.rva),
+                    "{why}: denoiser patch skipped: {e}"
+                ),
             }
         }
     }
@@ -512,12 +553,8 @@ impl LateDlls {
             let new = {
                 let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
                 let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
-                let new = larp_loader::load_title_dll(
-                    file,
-                    &self.title_dir,
-                    &self.cache_dir,
-                    &wanted,
-                )?;
+                let new =
+                    larp_loader::load_title_dll(file, &self.title_dir, &self.cache_dir, &wanted)?;
                 let hle = larp_hle::HleResolver::new(self.host.clone());
                 let old = larp_loader::WithTitleDlls {
                     inner: &hle,
@@ -601,3 +638,4 @@ impl LoaderLock {
         result
     }
 }
+

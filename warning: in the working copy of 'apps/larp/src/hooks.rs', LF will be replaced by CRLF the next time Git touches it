@@ -1,0 +1,5 @@
+Get-Content: 
+Line |
+  16 |  Get-Content -Raw -LiteralPath 'warning: in the working copy of 'apps/ …
+     |              ~~~~
+     | A parameter cannot be found that matches parameter name 'Raw'.

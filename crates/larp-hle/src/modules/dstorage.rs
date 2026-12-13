@@ -34,9 +34,9 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod hdd;
 mod stats;
 mod store;
-mod hdd;
 
 use stats::{Phase, Served, Stamp};
 
@@ -158,7 +158,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id, &name));
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File::new(file, id, &name),
+    );
     put(out, file)
 }
 
@@ -338,20 +341,41 @@ impl File {
         }
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, ReOpenFile,
+        };
         const GENERIC_READ: u32 = 0x8000_0000;
-        let mut direct = hdd::direct_io_enabled(self.is_hdd)
-            && !self.direct_disabled.load(Ordering::Acquire);
-        let flags = if direct { FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING } else { 0 };
+        let mut direct =
+            hdd::direct_io_enabled(self.is_hdd) && !self.direct_disabled.load(Ordering::Acquire);
+        let flags = if direct {
+            FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING
+        } else {
+            0
+        };
         // SAFETY: `self.file` is an open handle; the reopened handle is owned by us.
-        let mut handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, flags) };
+        let mut handle = unsafe {
+            ReOpenFile(
+                self.file.as_raw_handle(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                flags,
+            )
+        };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             if direct {
                 self.direct_disabled.store(true, Ordering::Release);
                 direct = false;
                 tracing::warn!(error = %std::io::Error::last_os_error(), "dstorage: Direct I/O handle unavailable; falling back to buffered reads");
                 // SAFETY: same live source handle, now reopened with buffered flags.
-                handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0) };
+                handle = unsafe {
+                    ReOpenFile(
+                        self.file.as_raw_handle(),
+                        GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        0,
+                    )
+                };
             }
         }
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -662,7 +686,10 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes = scheduler
+                .work
+                .wait(lanes)
+                .unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
@@ -873,7 +900,11 @@ impl Lane {
     fn flush(&mut self) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
-            if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
+            if waiting
+                .into_iter()
+                .chain(self.running.first_key_value().map(|r| *r.0))
+                .any(|s| s < seq)
+            {
                 return;
             }
             let Some((_, status)) = self.statuses.pop_front() else {
@@ -982,7 +1013,8 @@ impl Request {
     /// The range of title memory the read writes, if it names it by address
     /// (not with `PAGE_DESTINATION`).
     fn address_destination(&self) -> Option<(usize, usize)> {
-        (self.options & PAGE_DESTINATION == 0).then_some((self.destination as usize, self.destination_size as usize))
+        (self.options & PAGE_DESTINATION == 0)
+            .then_some((self.destination as usize, self.destination_size as usize))
     }
 
     /// Our file object for a file-backed request (`None` for memory sources,
@@ -1041,10 +1073,14 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
         return false;
     };
     let end = at.saturating_add(len.max(1));
-    let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
+    let meets = |d: Option<(usize, usize)>| {
+        d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)))
+    };
     let lanes = scheduler.lock();
     lanes.lanes.values().any(|l| {
-        l.unsubmitted.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
+        l.unsubmitted
+            .iter()
+            .any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
             || l.reads.iter().any(|r| meets(r.1.address_destination()))
             || l.running.values().any(|&d| meets(d))
     })
@@ -1074,7 +1110,6 @@ enum Command {
     Read(QueuedRequest, Option<Destination>),
     Status(Status),
 }
-
 
 /// A status entry to write, holding a reference on its array.
 struct Status {
@@ -1270,7 +1305,10 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             && hdd::raw_cache_enabled())
         .then(|| store::wanted(request, file_id(request)))
         .flatten();
-        if let Some(stored) = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get())) {
+        if let Some(stored) = wanted
+            .as_ref()
+            .and_then(|w| stats::timed(Phase::Store, || w.get()))
+        {
             let bytes = stored.bytes();
             if bytes.len() == size {
                 stats::timed(Phase::Write, || {
@@ -1307,11 +1345,17 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         }
         return Ok(Served::Plain);
     }
-    let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    let tables = if bc != 0 {
+        Some(bcpack_tables()?)
+    } else {
+        None
+    };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
+    let stored = wanted
+        .as_ref()
+        .and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
@@ -1360,7 +1404,9 @@ fn file_is_hdd(request: &Request) -> bool {
     }
     // SAFETY: file sources are the DirectStorage file objects created above;
     // the title keeps the COM object alive through request completion.
-    unsafe { &*request.source.cast::<Instance<File>>() }.state.is_hdd
+    unsafe { &*request.source.cast::<Instance<File>>() }
+        .state
+        .is_hdd
 }
 
 /// The store's name for a request's file (none for a memory source).
@@ -1391,7 +1437,13 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 
 /// The last stage into `out` (the destination's size): BCPack with
 /// `tables`, else zlib. Returns the bytes it produced.
-fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+fn unpack(
+    request: &Request,
+    bc: u8,
+    tables: Option<&Tables>,
+    source: &[u8],
+    out: &mut [u8],
+) -> Result<usize, HRESULT> {
     match tables {
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
@@ -1557,19 +1609,29 @@ fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io
         if done.0.is_null() {
             return Err(std::io::Error::last_os_error());
         }
-        let mut overlapped = OVERLAPPED { hEvent: done.0, ..Default::default() };
+        let mut overlapped = OVERLAPPED {
+            hEvent: done.0,
+            ..Default::default()
+        };
         overlapped.Anonymous.Anonymous.Offset = offset as u32;
         overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
         let len = out.len().min(1 << 30) as u32;
         let mut n = 0;
         // SAFETY: output and OVERLAPPED remain alive until GetOverlappedResult completes.
         let mut read = unsafe {
-            ReadFile(file.as_raw_handle(), out.as_mut_ptr(), len, std::ptr::null_mut(), &mut overlapped)
+            ReadFile(
+                file.as_raw_handle(),
+                out.as_mut_ptr(),
+                len,
+                std::ptr::null_mut(),
+                &mut overlapped,
+            )
         } != 0;
         let mut error = std::io::Error::last_os_error();
         if read || error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
             // SAFETY: waits for the read using the same live OVERLAPPED.
-            read = unsafe { GetOverlappedResult(file.as_raw_handle(), &overlapped, &mut n, 1) } != 0;
+            read =
+                unsafe { GetOverlappedResult(file.as_raw_handle(), &overlapped, &mut n, 1) } != 0;
             error = std::io::Error::last_os_error();
         }
         match error.raw_os_error() {
@@ -1622,7 +1684,10 @@ const RETRY_WAITS: [u64; 8] = [2, 5, 10, 20, 50, 100, 300, 1000];
 /// ERROR_COMMITMENT_LIMIT (1455), ERROR_NOT_ENOUGH_MEMORY (8),
 /// ERROR_OUTOFMEMORY (14): a read that may succeed a moment later.
 fn transient(error: &std::io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(8 | 14 | 1450 | 1451 | 1452 | 1453 | 1455))
+    matches!(
+        error.raw_os_error(),
+        Some(8 | 14 | 1450 | 1451 | 1452 | 1453 | 1455)
+    )
 }
 
 fn retried(error: &std::io::Error) {
@@ -1635,13 +1700,17 @@ fn retried(error: &std::io::Error) {
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
-        out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+        out.copy_from_slice(unsafe {
+            std::slice::from_raw_parts(request.source.cast(), out.len())
+        });
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let owned = entry.reader();
-    let (file, direct) = owned.as_ref().map_or((&entry.file, false), |(file, direct)| (file, *direct));
+    let (file, direct) = owned
+        .as_ref()
+        .map_or((&entry.file, false), |(file, direct)| (file, *direct));
     let mut done = 0;
     let mut waited = 0;
     let result = if hdd::enabled(entry.is_hdd) {
@@ -1650,57 +1719,98 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         let file_id = entry.cache_id;
         let source_file = entry.id.as_ref();
         let class = hdd::classify_path(&entry.name);
-        let read = hdd::read_at(file_id, source_file, class, request.offset, out, |buf, at| {
-            let mut local_done = 0;
-            while local_done < buf.len() {
-                let target = &mut buf[local_done..];
-                let result = if direct {
-                    read_direct(file, target, at + local_done as u64)
-                } else {
-                    file.seek_read(target, at + local_done as u64)
-                };
-                match result {
-                    Ok(0) => return if local_done == 0 { Ok(0) } else { Ok(local_done) },
-                    Ok(n) => local_done += n,
-                    Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
-                        retried(&error);
-                        std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
-                        waited += 1;
+        let read = hdd::read_at(
+            file_id,
+            source_file,
+            class,
+            request.offset,
+            out,
+            |buf, at| {
+                let mut local_done = 0;
+                while local_done < buf.len() {
+                    let target = &mut buf[local_done..];
+                    let result = if direct {
+                        read_direct(file, target, at + local_done as u64)
+                    } else {
+                        file.seek_read(target, at + local_done as u64)
+                    };
+                    match result {
+                        Ok(0) => {
+                            return if local_done == 0 {
+                                Ok(0)
+                            } else {
+                                Ok(local_done)
+                            };
+                        }
+                        Ok(n) => local_done += n,
+                        Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
+                            retried(&error);
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                RETRY_WAITS[waited],
+                            ));
+                            waited += 1;
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
                 }
-            }
-            Ok(local_done)
-        });
+                Ok(local_done)
+            },
+        );
         let read = match (direct, read) {
             (true, Err(error)) => {
                 if !entry.direct_disabled.swap(true, Ordering::AcqRel) {
                     tracing::warn!(%error, path = %entry.name, "dstorage: Direct I/O read failed; retrying through buffered I/O");
                 }
                 waited = 0;
-                hdd::read_at(file_id, source_file, class, request.offset, out, |buf, at| {
-                    let mut local_done = 0;
-                    while local_done < buf.len() {
-                        match entry.file.seek_read(&mut buf[local_done..], at + local_done as u64) {
-                            Ok(0) => return if local_done == 0 { Ok(0) } else { Ok(local_done) },
-                            Ok(n) => local_done += n,
-                            Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
-                                retried(&error);
-                                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
-                                waited += 1;
+                hdd::read_at(
+                    file_id,
+                    source_file,
+                    class,
+                    request.offset,
+                    out,
+                    |buf, at| {
+                        let mut local_done = 0;
+                        while local_done < buf.len() {
+                            match entry
+                                .file
+                                .seek_read(&mut buf[local_done..], at + local_done as u64)
+                            {
+                                Ok(0) => {
+                                    return if local_done == 0 {
+                                        Ok(0)
+                                    } else {
+                                        Ok(local_done)
+                                    };
+                                }
+                                Ok(n) => local_done += n,
+                                Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
+                                    retried(&error);
+                                    std::thread::sleep(std::time::Duration::from_millis(
+                                        RETRY_WAITS[waited],
+                                    ));
+                                    waited += 1;
+                                }
+                                Err(error) => return Err(error),
                             }
-                            Err(error) => return Err(error),
                         }
-                    }
-                    Ok(local_done)
-                })
+                        Ok(local_done)
+                    },
+                )
             }
             (_, result) => result,
         };
-        read.map_err(|error| if error.kind() == std::io::ErrorKind::UnexpectedEof { END_OF_FILE } else { from_win32(&error) })
+        read.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                END_OF_FILE
+            } else {
+                from_win32(&error)
+            }
+        })
     } else {
         loop {
-            if done == out.len() { break Ok(()); }
+            if done == out.len() {
+                break Ok(());
+            }
             match file.seek_read(&mut out[done..], request.offset + done as u64) {
                 Ok(0) => break Err(END_OF_FILE),
                 Ok(n) => done += n,
@@ -1715,7 +1825,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         }
     };
     if let Some(reader) = owned {
-        entry.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+        entry
+            .readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(reader);
     }
     result
 }
@@ -1742,7 +1856,8 @@ fn into_destination(
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
             let whole = request.destination_size as usize;
-            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), whole) };
+            let out =
+                unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), whole) };
             let written = fill(&mut out[..len])?;
             // Every byte of the destination is written: those the request
             // does not bring are zeros. The buffer's bytes are not zeroed
@@ -1888,7 +2003,10 @@ mod queue_tests {
             .get_mut(&id)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
+            .push(Command::Read(
+                QueuedRequest::new(test_req(source_size, ZLIB)),
+                None,
+            ));
         lanes.submit(id);
     }
 
@@ -2053,3 +2171,4 @@ mod queue_tests {
         lanes.finish(&resumed, Ok(()));
     }
 }
+

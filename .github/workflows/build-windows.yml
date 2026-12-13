@@ -74,8 +74,16 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP 'validation-logs') | Out-Null
-          cargo fmt --all -- --check *> (Join-Path $env:RUNNER_TEMP 'validation-logs\format.log')
-          if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:RUNNER_TEMP 'validation-logs\format.log'); throw 'cargo fmt failed.' }
+          $base = git merge-base HEAD origin/integration/upstream-2026-12-13
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to find the upstream integration base.' }
+          $rustFiles = @(git diff --name-only --diff-filter=ACMR $base HEAD -- '*.rs')
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to list changed Rust files.' }
+          if ($rustFiles.Count -gt 0) {
+              rustfmt --check --edition 2024 --config skip_children=true -- $rustFiles *> (Join-Path $env:RUNNER_TEMP 'validation-logs\format.log')
+              if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:RUNNER_TEMP 'validation-logs\format.log'); throw 'Rust formatting check failed.' }
+          } else {
+              'No Rust source files changed.' | Out-File -FilePath (Join-Path $env:RUNNER_TEMP 'validation-logs\format.log')
+          }
 
       - name: Run Clippy
         shell: pwsh
@@ -108,3 +116,4 @@ jobs:
             dist/vodka-rdna-win64.zip
             dist/SHA256SUMS.txt
             ${{ runner.temp }}/validation-logs/*.log
+

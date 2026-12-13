@@ -146,7 +146,10 @@ mod on {
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
         push(&QUEUE_US, queued.0.elapsed().as_micros());
-        SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
+        SINCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Instant::now);
     }
 
     fn push(list: &Mutex<Vec<u32>>, us: u128) {
@@ -170,7 +173,8 @@ mod on {
         let bytes = u64::from(request.destination_size);
         REQUESTS[kind].fetch_add(1, Relaxed);
         BYTES[kind].fetch_add(bytes, Relaxed);
-        let size = (bytes.saturating_sub(1).max(1).ilog2().saturating_sub(10) as usize / 2).min(SIZES - 1);
+        let size =
+            (bytes.saturating_sub(1).max(1).ilog2().saturating_sub(10) as usize / 2).min(SIZES - 1);
         BY_SIZE[size].fetch_add(1, Relaxed);
         SOURCES[usize::from(options & MEMORY_SOURCE != 0)].fetch_add(1, Relaxed);
         let served = match served {
@@ -268,7 +272,14 @@ mod on {
         tracing::debug!(
             "dstorage destination sizes: to 4 KiB {}, 4-16 KiB {}, 16-64 KiB {}, 64-256 KiB {}, 256 KiB-1 MiB {}, \
              1-4 MiB {}, 4-16 MiB {}, over 16 MiB {}",
-            sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5], sizes[6], sizes[7]
+            sizes[0],
+            sizes[1],
+            sizes[2],
+            sizes[3],
+            sizes[4],
+            sizes[5],
+            sizes[6],
+            sizes[7]
         );
         let mut busy = 0;
         let served: Vec<String> = ["plain", "decoded", "from the store"]
@@ -311,3 +322,4 @@ mod on {
         super::super::hdd::report();
     }
 }
+
