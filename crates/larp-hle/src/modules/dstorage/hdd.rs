@@ -7,7 +7,6 @@
 //! aligned to 4 KiB. Requests larger than 128 KiB bypass read-ahead.
 
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Instant;
 
 const SLOTS: usize = 16;
 const BLOCK: usize = 256 * 1024;
@@ -110,15 +109,6 @@ pub(crate) fn acquire(class: u8, file: u64, offset: u64) -> impl Drop {
     ARBITER.acquire(class.min(3), file, offset)
 }
 
-#[derive(Clone, Copy)]
-struct Slot {
-    file: u64,
-    base: u64,
-    len: usize,
-    eof: bool,
-    used: u64,
-    data: Option<&'static mut [u8]>,
-}
 // A slot's buffer is exclusively accessed under CACHE. Store owned boxed slices
 // separately to avoid self-referential slot state.
 struct CacheSlot {
