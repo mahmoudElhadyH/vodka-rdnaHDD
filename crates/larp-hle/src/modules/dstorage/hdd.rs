@@ -134,7 +134,7 @@ pub(crate) fn enabled(is_hdd: bool) -> bool {
     if on {
         static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::info!("dstorage: HDD C-LOOK arbitration and bounded read-ahead enabled (LARP_DSTORAGE_HDD=auto/1/full)");
+            tracing::info!("dstorage: HDD C-LOOK arbitration and bounded read-ahead enabled (LARP_DSTORAGE_HDD=auto/soft/1/full)");
         }
     }
     on
