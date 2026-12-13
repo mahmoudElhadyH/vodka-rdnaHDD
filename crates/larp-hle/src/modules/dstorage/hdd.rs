@@ -18,7 +18,7 @@ const ALIGN: u64 = !4095;
 /// 2 urgent world/collision data, 1 normal assets. Conservative by design.
 pub(crate) fn classify_path(path: &str) -> u8 {
     let lower = path.to_ascii_lowercase();
-    let file = lower.rsplit(['\\\\', '/']).next().unwrap_or("");
+    let file = lower.rsplit(['\\', '/']).next().unwrap_or("");
     if ["audio.rpf", "movies.rpf", "speech.rpf", "radio.rpf"].contains(&file)
         || file.starts_with("sfx") || file.starts_with("cutscene") || file.starts_with("anim")
     {
