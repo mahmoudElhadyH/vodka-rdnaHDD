@@ -595,6 +595,66 @@ fn effective_request_class(
     }
 }
 
+/// Keep the camera-sensitive streaming classes covered by regression tests.
+/// These are path-level scheduling hints, not world-coordinate asset predictions.
+#[cfg(test)]
+mod hdd_streaming_class_tests {
+    use super::*;
+
+    #[test]
+    fn world_geometry_and_collision_are_urgent() {
+        for path in [
+            r"G:\game\levels.rpf",
+            r"G:\game\roads\sector_12.ymap",
+            r"G:\game\collision\bounds.ybn",
+            r"G:\game\navmesh\district.ynv",
+            r"G:\game\buildings\house.ydr",
+        ] {
+            assert_eq!(stream_class_for_path(path), 2, "{path}");
+        }
+    }
+
+    #[test]
+    fn background_media_never_steals_world_priority() {
+        for path in [
+            r"G:\game\audio.rpf",
+            r"G:\game\sfx_city.rpf",
+            r"G:\game\movies.rpf",
+            r"G:\game\cutscene_intro.rpf",
+        ] {
+            assert_eq!(stream_class_for_path(path), 0, "{path}");
+            assert!(!is_soft_readahead_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn foliage_and_textures_are_eligible_for_readahead() {
+        for path in [
+            r"G:\game\vegetation\trees.ytyp",
+            r"G:\game\textures\forest.ytd",
+            r"G:\game\models\props.ydr",
+        ] {
+            assert!(is_soft_readahead_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn priority_preserves_world_over_background_during_fast_motion() {
+        assert_eq!(effective_request_class(0, Some(2), true, true, 30.0, 30.0, 100), 3);
+        assert_eq!(effective_request_class(3, Some(0), true, true, 30.0, 30.0, 100), 0);
+        assert_eq!(effective_request_class(1, Some(1), true, true, 30.0, 30.0, 100), 1);
+    }
+
+    #[test]
+    fn teleport_discards_velocity_instead_of_prefetching_far_away() {
+        let mut tracker = CameraVelocityTracker::default();
+        let start = Instant::now();
+        assert_eq!(tracker.update([0.0, 0.0, 0.0], start), (0.0, 0.0));
+        let after = start + std::time::Duration::from_millis(100);
+        assert_eq!(tracker.update([1000.0, 0.0, 0.0], after), (0.0, 0.0));
+    }
+}
+
 fn is_soft_readahead_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let file = lower.rsplit(['\\', '/']).next().unwrap_or("");
