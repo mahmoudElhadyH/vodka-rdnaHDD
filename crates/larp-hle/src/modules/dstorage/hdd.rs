@@ -33,17 +33,82 @@ pub(crate) fn classify_path(path: &str) -> u8 {
     1
 }
 
-pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_DSTORAGE_HDD")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
-        if on {
-            tracing::info!("dstorage: HDD C-LOOK arbitration and 4 MiB bounded read-ahead enabled (LARP_DSTORAGE_HDD=1)");
-        }
-        on
+#[derive(Clone, Copy)]
+enum Mode { Auto, Force, Off }
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_DSTORAGE_HDD").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false") => Mode::Off,
+        Some("1" | "on" | "true" | "force") => Mode::Force,
+        _ => Mode::Auto,
     })
+}
+
+/// Auto-detects the backing physical drive once when a DirectStorage file opens.
+/// LARP_DSTORAGE_HDD=1 forces the HDD path; 0 disables it; unset/auto detects.
+pub(crate) fn file_is_hdd(file: &std::fs::File) -> Option<bool> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let mut buf = vec![0u16; 512];
+    // SAFETY: valid open file handle and writable UTF-16 buffer.
+    let len = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+    if len == 0 { return None; }
+    if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        // SAFETY: resized buffer fits the returned path and NUL.
+        let len = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        if len == 0 || len >= buf.len() { return None; }
+        buf.truncate(len);
+    } else {
+        buf.truncate(len);
+    }
+    let path = std::path::PathBuf::from(OsString::from_wide(&buf));
+    drive_is_hdd(&path)
+}
+
+fn drive_is_hdd(path: &std::path::Path) -> Option<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    let s = path.to_string_lossy();
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() { return None; }
+    let volume = format!(r"\\.\{}:", (bytes[0] as char).to_ascii_uppercase());
+    let wide: Vec<u16> = std::ffi::OsStr::new(&volume).encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: opening the volume with zero desired access requires no elevation.
+    let handle = unsafe { CreateFileW(wide.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+    if handle == INVALID_HANDLE_VALUE { return None; }
+    let mut query = [0u8; 12];
+    query[..4].copy_from_slice(&7u32.to_le_bytes());
+    let mut out = [0u8; 12];
+    let mut returned = 0u32;
+    // SAFETY: IOCTL_STORAGE_QUERY_PROPERTY, valid volume handle and 12-byte buffers.
+    let ok = unsafe { DeviceIoControl(handle, 0x002D_1400, query.as_ptr().cast(), 12,
+        out.as_mut_ptr().cast(), 12, &mut returned, std::ptr::null_mut()) };
+    // SAFETY: handle was opened above.
+    unsafe { CloseHandle(handle) };
+    if ok == 0 || returned < 9 { return None; }
+    let size = u32::from_le_bytes(out[4..8].try_into().ok()?);
+    (size >= 9).then_some(out[8] != 0)
+}
+
+pub(crate) fn enabled(is_hdd: bool) -> bool {
+    let on = match mode() { Mode::Auto => is_hdd, Mode::Force => true, Mode::Off => false };
+    if on {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!("dstorage: HDD C-LOOK arbitration and 4 MiB bounded read-ahead enabled (LARP_DSTORAGE_HDD=auto/1)");
+        }
+    }
+    on
 }
 
 #[derive(Clone, Copy)]
