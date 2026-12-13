@@ -195,7 +195,7 @@ fn is_readahead_path(path: &str) -> bool {
 /// Detects a physical spinning disk from the actual backing handle. This also
 /// works when the title addresses its game files through a virtual G: drive,
 /// because GetFinalPathNameByHandleW resolves the host path first.
-fn file_is_hdd(file: &std::fs::File) -> Option<bool> {
+pub(super) fn file_is_hdd(file: &std::fs::File) -> Option<bool> {
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
 
     let mut buffer = vec![0u16; 512];

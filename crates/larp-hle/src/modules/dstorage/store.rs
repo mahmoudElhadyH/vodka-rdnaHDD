@@ -543,6 +543,22 @@ pub(crate) struct Wanted<'a> {
     file: &'a FileId,
 }
 
+/// Whether the decoded-result store is positively identified as SSD-backed.
+/// Unknown drive types are conservative: fast-only workers must not assume
+/// the cache is faster than the source HDD unless Windows confirms the target.
+fn cache_on_ssd() -> bool {
+    static SSD: OnceLock<bool> = OnceLock::new();
+    *SSD.get_or_init(|| {
+        let Some(store) = STORE.get() else {
+            return false;
+        };
+        let Ok(file) = OpenOptions::new().read(true).open(&store.data) else {
+            return false;
+        };
+        matches!(super::hdd::file_is_hdd(&file), Some(false))
+    })
+}
+
 /// The store's interest in a request: a BCPack request (with or without
 /// zlib) from a file the store can tell apart, while the store is open.
 /// zlib alone is not stored: its inflate is a small part of the requests'
@@ -656,7 +672,7 @@ impl Wanted<'_> {
     /// a fast worker when its decoded result is already indexed on the SSD.
     /// The normal get() path still validates the complete record before use.
     pub(crate) fn might_hit(&self) -> bool {
-        if STATE.load(Acquire) != READY {
+        if STATE.load(Acquire) != READY || !cache_on_ssd() {
             return false;
         }
         STORE.get().is_some_and(|store| {
