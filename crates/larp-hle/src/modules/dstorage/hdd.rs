@@ -20,22 +20,46 @@ const ALIGN: u64 = !4095;
 pub(crate) fn classify_path(path: &str) -> u8 {
     let lower = path.to_ascii_lowercase();
     let file = lower.rsplit(['\\', '/']).next().unwrap_or("");
+
+    // Audio/video and cinematic streams are background. Animation is not:
+    // vehicle and world animation data is needed for active gameplay.
     if ["audio.rpf", "movies.rpf", "speech.rpf", "radio.rpf"].contains(&file)
-        || file.starts_with("sfx") || file.starts_with("cutscene") || file.starts_with("anim")
+        || file.starts_with("sfx")
+        || file.starts_with("cutscene")
+        || lower.contains("\\audio\\")
+        || lower.contains("/audio/")
+        || lower.contains("\\movies\\")
+        || lower.contains("/movies/")
+        || lower.contains("\\cutscene\\")
+        || lower.contains("/cutscene/")
     {
         return 0;
     }
-    if ["levels.rpf", "navmeshes.rpf", "data.rpf", "packs.rpf", "script.rpf", "common.rpf"].contains(&file)
-        || lower.contains("collision") || lower.contains("bounds") || lower.contains("roads")
-        || lower.contains("navmesh") || file.ends_with(".ybn") || file.ends_with(".ybd")
+
+    // Core world metadata and collision/navmesh/road resources preempt
+    // texture and media traffic, even inside a single DirectStorage queue.
+    if ["levels.rpf", "navmeshes.rpf", "data.rpf", "packs.rpf", "script.rpf", "common.rpf"]
+        .contains(&file)
+        || lower.contains("collision")
+        || lower.contains("bounds")
+        || lower.contains("physics")
+        || lower.contains("navmesh")
+        || lower.contains("\\roads\\")
+        || lower.contains("/roads/")
+        || file.ends_with(".ybn")
+        || file.ends_with(".ybd")
+        || file.ends_with(".ynv")
+        || file.ends_with(".ynd")
     {
         return 2;
     }
+
+    // .ttpf texture databases, anim.rpf and ordinary assets stay normal.
     1
 }
 
 #[derive(Clone, Copy)]
-enum Mode { Auto, Force, Off }
+enum Mode { Auto, Force, Full, Off }
 
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
@@ -102,14 +126,27 @@ fn drive_is_hdd(path: &std::path::Path) -> Option<bool> {
 }
 
 pub(crate) fn enabled(is_hdd: bool) -> bool {
-    let on = match mode() { Mode::Auto => is_hdd, Mode::Force => true, Mode::Off => false };
+    let on = match mode() { Mode::Auto => is_hdd, Mode::Force | Mode::Full => true, Mode::Off => false };
     if on {
         static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::info!("dstorage: HDD C-LOOK arbitration and 4 MiB bounded read-ahead enabled (LARP_DSTORAGE_HDD=auto/1)");
+            tracing::info!("dstorage: HDD C-LOOK arbitration and bounded read-ahead enabled (LARP_DSTORAGE_HDD=auto/1/full)");
         }
     }
     on
+}
+
+/// Enables persistent raw-read caching through the existing bounded store.
+/// The launcher supplies the cache directory; this remains opt-in because
+/// cache placement and available SSD space are machine-specific.
+pub(crate) fn raw_cache_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(mode(), Mode::Full)
+            || std::env::var("LARP_DSTORAGE_RAW_CACHE")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
 }
 
 #[derive(Clone, Copy)]
