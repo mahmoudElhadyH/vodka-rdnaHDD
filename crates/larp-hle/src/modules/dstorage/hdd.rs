@@ -1,7 +1,7 @@
 //! HDD-aware DirectStorage reads, adapted from Victory-Hydra's C-LOOK arbiter
 //! and bounded 256 KiB read-ahead cache. This module is deliberately isolated:
 //! HDDs are detected from the backing volume's seek-penalty property; SSDs keep
-//! the stock read path. LARP_DSTORAGE_HDD=1 forces the path, 0 disables it.
+//! the stock read path. LARP_DSTORAGE_HDD=soft/full enables optional modes, 1 forces scheduling, 0 disables.
 //!
 //! The cache is bounded to 4 MiB (16 x 256 KiB),
 //! allocated lazily, keyed by the lifetime-stable DirectStorage file object and
@@ -141,8 +141,8 @@ pub(crate) fn enabled(is_hdd: bool) -> bool {
 }
 
 /// Enables persistent raw-read caching through the existing bounded store.
-/// The launcher supplies the cache directory; this remains opt-in because
-/// cache placement and available SSD space are machine-specific.
+/// The launcher supplies the cache directory; the cache is enabled only in full
+/// mode (or by explicit override) and only when that directory is on an SSD.
 /// Direct I/O is used only for detected HDDs in full mode. A failed open or
 /// read falls back to the ordinary buffered handle for that file.
 pub(crate) fn direct_io_enabled(is_hdd: bool) -> bool {
