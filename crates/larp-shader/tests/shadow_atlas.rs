@@ -129,4 +129,3 @@ fn replacements_keep_the_visibility_in_the_high_bits() {
         assert!(!class_at_6, "{hash} reads the class at bit 6");
     }
 }
-
