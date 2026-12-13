@@ -1480,8 +1480,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let mut done = 0;
     let mut waited = 0;
     let result = if hdd::enabled() {
-        // The DirectStorage file object is reference-held for the whole job,
-        // so its address is a stable per-open-file key for the bounded cache.
+        // The DirectStorage file object is reference-held for the whole job;
+        // its monotonic cache ID cannot alias a later file after allocator reuse.
         let file_id = entry.cache_id;
         let class = hdd::classify_path(&entry.name);
         hdd::read_at(file_id, class, request.offset, out, |buf, at| {
@@ -1499,7 +1499,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
                 }
             }
             Ok(local_done)
-        }).map_err(|error| from_win32(&error))
+        }).map_err(|error| if error.kind() == std::io::ErrorKind::UnexpectedEof { END_OF_FILE } else { from_win32(&error) })
     } else {
         loop {
             if done == out.len() { break Ok(()); }
