@@ -487,7 +487,8 @@ pub(crate) fn read_at(
     while done < out.len() {
         let len = (out.len() - done).min(PREEMPT);
         let at = offset + done as u64;
-        throttle(class, len);\n        let _guard = acquire(class, file_id, at);
+        throttle(class, len);
+        let _guard = acquire(class, file_id, at);
         let mut chunk_done = 0usize;
         while chunk_done < len {
             let ask = (len - chunk_done).min(MAX_REQUEST);
