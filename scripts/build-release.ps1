@@ -204,6 +204,10 @@ if ($SkipBuild) {
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = $null
         CARGO_TARGET_DIR = $launcherTargetDir
+        # The game build profile values must not leak into the launcher cargo invocation.
+        CARGO_PROFILE_RELEASE = $null
+        CARGO_PROFILE_RELEASE_LTO = $null
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $null
         VODKA_BUILD_ID = $buildId
     } { cargo build --release --locked }
 }
