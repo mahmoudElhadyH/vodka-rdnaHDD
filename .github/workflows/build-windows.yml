@@ -1,0 +1,119 @@
+name: Windows x64 integration build
+
+on:
+  push:
+    branches: [integration/hdd-upstream-2026-12-13]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate-and-build:
+    name: Validate and package Windows x64 release
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: rustup toolchain install
+
+      - name: Download pinned DirectX Shader Compiler
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'dxc.zip'
+          $destination = Join-Path $env:RUNNER_TEMP 'dxc'
+          $url = 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip'
+          $expected = 'c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+              throw "DXC archive SHA-256 mismatch: expected $expected, got $actual"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
+          $compiler = Get-ChildItem -LiteralPath $destination -Filter dxc.exe -Recurse -File |
+              Where-Object { $_.Directory.Name -eq 'x64' -and $_.Directory.Parent.Name -eq 'bin' } |
+              Select-Object -First 1
+          if (-not $compiler) {
+              throw 'The verified DXC archive did not contain bin/x64/dxc.exe.'
+          }
+          "DXC=$($compiler.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $compiler.FullName -help | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+              throw "DXC failed to start: $($compiler.FullName)"
+          }
+
+      - name: Cache Rust build output
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-x64-hydra
+
+      - name: Check Rust formatting
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP 'validation-logs') | Out-Null
+          $base = git merge-base HEAD origin/integration/upstream-2026-12-13
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to find the upstream integration base.' }
+          $rustFiles = @(git diff --name-only --diff-filter=ACMR $base HEAD -- '*.rs' | Where-Object { $_ -notmatch '^launcher/' })
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to list changed Rust files.' }
+          if ($rustFiles.Count -gt 0) {
+              rustfmt --check --edition 2024 --config skip_children=true -- $rustFiles *> (Join-Path $env:RUNNER_TEMP 'validation-logs\format.log')
+              if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:RUNNER_TEMP 'validation-logs\format.log'); throw 'Rust formatting check failed.' }
+          } else {
+              'No Rust source files changed.' | Out-File -FilePath (Join-Path $env:RUNNER_TEMP 'validation-logs\format.log')
+          }
+
+      - name: Run Clippy
+        shell: pwsh
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D clippy::correctness -A clippy::not_unsafe_ptr_arg_deref *> (Join-Path $env:RUNNER_TEMP 'validation-logs\clippy.log')
+          if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:RUNNER_TEMP 'validation-logs\clippy.log'); throw 'cargo clippy failed.' }
+
+      - name: Run workspace tests
+        shell: pwsh
+        run: |
+          cargo test --workspace --locked *> (Join-Path $env:RUNNER_TEMP 'validation-logs\tests.log')
+          if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:RUNNER_TEMP 'validation-logs\tests.log'); throw 'cargo test failed.' }
+
+      - name: Build and package portable release
+        shell: pwsh
+        run: |
+          try {
+              Start-Transcript -Path (Join-Path $env:RUNNER_TEMP 'validation-logs\release-build.log')
+              .\scripts\build-release.ps1 -SkipInstaller
+          } finally {
+              Stop-Transcript -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload release and validation logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-rdna-win64-integration
+          if-no-files-found: error
+          path: |
+            dist/vodka-rdna-win64.zip
+            dist/SHA256SUMS.txt
+            ${{ runner.temp }}/validation-logs/*.log
+

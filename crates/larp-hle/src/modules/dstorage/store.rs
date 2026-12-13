@@ -33,7 +33,10 @@ use std::fs::OpenOptions;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
@@ -43,7 +46,8 @@ use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 pub(crate) fn check() -> bool {
     static CHECK: OnceLock<bool> = OnceLock::new();
     cfg!(feature = "diagnostics")
-        && *CHECK.get_or_init(|| std::env::var_os("LARP_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
+        && *CHECK
+            .get_or_init(|| std::env::var_os("LARP_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
 }
 
 const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
@@ -59,7 +63,8 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
-const DEFAULT_CAP_GB: u64 = 256;
+const DEFAULT_CAP_GB: u64 = 8;
+const KEEP_FREE_BYTES: u64 = 5 << 30;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are merged with their record header into one write.
@@ -170,6 +175,20 @@ struct Entry {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
+fn available_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: path is NUL-terminated UTF-16 and all output pointers are valid.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
+    (ok != 0).then_some(available)
+}
+
 fn parse_cap_bytes(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_CAP_GB)
@@ -179,7 +198,26 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
-    let cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
+    // Raw streaming cache is enabled only when this store is on an SSD. The
+    // decoded BCPack store remains available on either drive.
+    let _ = std::fs::create_dir_all(&dir);
+    let cache_ssd = super::hdd::cache_dir_is_ssd(&dir).unwrap_or(false);
+    super::hdd::set_cache_dir_ssd(cache_ssd);
+    if !cache_ssd {
+        tracing::info!(dir = %dir.display(), "dstorage: raw SSD stream cache disabled (cache directory is not confirmed on an SSD)");
+    }
+    let requested_cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
+    let available = available_bytes(&dir);
+    let cap = available
+        .map(|bytes| requested_cap.min(bytes.saturating_sub(KEEP_FREE_BYTES)))
+        .unwrap_or(requested_cap);
+    tracing::info!(
+        dir = %dir.display(),
+        requested_gb = requested_cap >> 30,
+        effective_gb = cap >> 30,
+        available_gb = available.unwrap_or(0) >> 30,
+        "dstorage: bounded persistent cache capacity"
+    );
     let store = Store::new(&dir, cap);
     if STORE.set(store).is_err() {
         return;
@@ -188,6 +226,15 @@ pub(crate) fn open(dir: PathBuf) {
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
+            crate::modules::placement::bind_background_ecores(true);
+            #[cfg(windows)]
+            // SAFETY: pseudo-handle refers to this newly spawned cache-writer thread.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                );
+            }
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {
@@ -294,8 +341,8 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             index_end: HEADER,
         });
     }
-    let data_len = data.metadata()?.len();
-    let index_len = index.metadata()?.len();
+    let mut data_len = data.metadata()?.len();
+    let mut index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
     let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
     let (mut data_end, mut bad) = (HEADER, 0u64);
@@ -307,7 +354,9 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         let bytes = take * INDEX_RECORD;
         read_all_at(&index, &mut chunk[..bytes], at)?;
         for record in chunk[..bytes].chunks_exact(INDEX_RECORD) {
-            let word = |off: usize| u32::from_le_bytes(record[off..off + 4].try_into().unwrap_or_default());
+            let word = |off: usize| {
+                u32::from_le_bytes(record[off..off + 4].try_into().unwrap_or_default())
+            };
             let own = word(INDEX_RECORD - 4);
             let loc = Loc {
                 offset: u64::from_le_bytes(record[KEY..KEY + 8].try_into().unwrap_or_default()),
@@ -330,7 +379,25 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         remaining -= take;
         at += bytes as u64;
     }
-    let index_end = HEADER + (whole * INDEX_RECORD) as u64;
+    let mut index_end = HEADER + (whole * INDEX_RECORD) as u64;
+    if data_end > store.cap {
+        // A prior build may have used a larger default cap. Reset the old
+        // append-only cache rather than allowing it to keep occupying the SSD.
+        data.set_len(HEADER)?;
+        index.set_len(HEADER)?;
+        write_all_at(&data, &header, 0)?;
+        write_all_at(&index, &header, 0)?;
+        map.clear();
+        data_end = HEADER;
+        index_end = HEADER;
+        data_len = HEADER;
+        index_len = HEADER;
+        tracing::warn!(
+            dir = %dir.display(),
+            cap_gb = store.cap >> 30,
+            "dstorage store: previous cache exceeded the new cap; cleared it"
+        );
+    }
     if index_len > index_end {
         index.set_len(index_end)?;
     }
@@ -374,11 +441,17 @@ fn append_entry(
     entry: &Entry,
     write_buf: &mut Vec<u8>,
 ) -> std::io::Result<WriteOutcome> {
-    if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
+    if store
+        .index
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&entry.key)
+    {
         return Ok(WriteOutcome::Duplicate);
     }
     let bytes = &entry.bytes.0;
-    let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
+    let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len()))
+    else {
         return Ok(WriteOutcome::Oversized);
     };
     let loc = Loc {
@@ -393,7 +466,11 @@ fn append_entry(
     let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
     write_buf.clear();
-    write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
+    write_buf.reserve(if merge {
+        head_len + bytes.len()
+    } else {
+        head_len
+    });
     write_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
     write_buf.extend_from_slice(&loc.path_len.to_le_bytes());
     write_buf.extend_from_slice(&entry.key.0);
@@ -501,14 +578,20 @@ impl FileId {
             time: meta.last_write_time(),
         })
     }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// What decides a request's decoded bytes.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key([u8; KEY]);
 
 impl Hash for Key {
@@ -524,12 +607,35 @@ impl Key {
     fn of(file: &FileId, request: &Request) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
-        let intermediate = if decoding & ZLIB != 0 { request.intermediate_size } else { 0 };
+        let intermediate = if decoding & ZLIB != 0 {
+            request.intermediate_size
+        } else {
+            0
+        };
         let words = [file.path_hash, file.size, file.time, request.offset];
         for (i, w) in words.iter().enumerate() {
             key[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
         }
-        let small = [request.source_size, intermediate, request.destination_size, decoding as u32];
+        let small = [
+            request.source_size,
+            intermediate,
+            request.destination_size,
+            decoding as u32,
+        ];
+        for (i, w) in small.iter().enumerate() {
+            key[32 + i * 4..36 + i * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        Key(key)
+    }
+
+    fn raw_block(file: &FileId, offset: u64, len: usize) -> Key {
+        let mut key = [0u8; KEY];
+        let words = [file.path_hash, file.size, file.time, offset];
+        for (i, w) in words.iter().enumerate() {
+            key[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        let len = len as u32;
+        let small = [len, 0, len, 0];
         for (i, w) in small.iter().enumerate() {
             key[32 + i * 4..36 + i * 4].copy_from_slice(&w.to_le_bytes());
         }
@@ -543,12 +649,54 @@ pub(crate) struct Wanted<'a> {
     file: &'a FileId,
 }
 
+/// Reads a previously predicted, SSD-backed source block. The returned
+/// length is the bytes that exist before EOF, bounded by `max_len`.
+pub(crate) fn raw_block<'a>(file: &'a FileId, offset: u64, max_len: usize) -> Option<Stored> {
+    if !super::hdd::raw_cache_enabled()
+        || max_len == 0
+        || max_len > 256 * 1024
+        || offset >= file.size
+    {
+        return None;
+    }
+    let len = file.size.saturating_sub(offset).min(max_len as u64) as usize;
+    let wanted = Wanted {
+        key: Key::raw_block(file, offset, len),
+        file,
+    };
+    let stored = wanted.get()?;
+    (stored.bytes().len() == len).then_some(stored)
+}
+
+/// Queues a predicted raw source block in the same bounded SSD store used by
+/// decoded BCPack results. A full queue/cap simply drops this warm-cache copy.
+pub(crate) fn keep_raw_block(file: &FileId, offset: u64, bytes: &[u8]) {
+    if !super::hdd::raw_cache_enabled()
+        || bytes.is_empty()
+        || bytes.len() > 256 * 1024
+        || offset
+            .checked_add(bytes.len() as u64)
+            .is_none_or(|end| end > file.size)
+    {
+        return;
+    }
+    let wanted = Wanted {
+        key: Key::raw_block(file, offset, bytes.len()),
+        file,
+    };
+    if let Some(kept) = wanted.keep(bytes) {
+        wanted.put(kept);
+    }
+}
+
 /// The store's interest in a request: a BCPack request (with or without
 /// zlib) from a file the store can tell apart, while the store is open.
 /// zlib alone is not stored: its inflate is a small part of the requests'
 /// time, and a hit would read more bytes than the source it saves.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    if request.options & BCPACK == 0
+        && (!super::hdd::raw_cache_enabled() || request.source_size > 256 * 1024)
+    {
         return None;
     }
     match STATE.load(Acquire) {
@@ -663,7 +811,13 @@ impl Wanted<'_> {
     }
 
     fn get_from(&self, store: &Store) -> Option<Stored> {
-        let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
+        let Some(loc) = store
+            .index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.key)
+            .copied()
+        else {
             MISSES.fetch_add(1, Relaxed);
             return None;
         };
@@ -717,9 +871,16 @@ impl Wanted<'_> {
             && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
             && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
         if ok {
-            Ok(Stored { record, start, end: need })
+            Ok(Stored {
+                record,
+                start,
+                end: need,
+            })
         } else {
-            READER.with(|cell| cell.borrow_mut().return_scratch(std::mem::take(&mut record)));
+            READER.with(|cell| {
+                cell.borrow_mut()
+                    .return_scratch(std::mem::take(&mut record))
+            });
             Err(Unread::Bad)
         }
     }
@@ -849,7 +1010,10 @@ mod tests {
         fn drop(&mut self) {
             let _ = READER.try_with(|cell| {
                 if let Ok(mut reader) = cell.try_borrow_mut()
-                    && reader.open.as_ref().is_some_and(|(p, _)| p.starts_with(&self.0))
+                    && reader
+                        .open
+                        .as_ref()
+                        .is_some_and(|(p, _)| p.starts_with(&self.0))
                 {
                     reader.open = None;
                 }
@@ -866,6 +1030,18 @@ mod tests {
             size: 123_456,
             time: 789_012,
         }
+    }
+
+    #[test]
+    fn predicted_raw_block_keys_follow_file_version_offset_and_length() {
+        let file = fake_file("G:\\data\\textures.rpf");
+        let first = Key::raw_block(&file, 0, 256 * 1024);
+        assert_eq!(first, Key::raw_block(&file, 0, 256 * 1024));
+        assert_ne!(first, Key::raw_block(&file, 256 * 1024, 256 * 1024));
+        assert_ne!(first, Key::raw_block(&file, 0, 128 * 1024));
+        let mut changed = fake_file("G:\\data\\textures.rpf");
+        changed.time += 1;
+        assert_ne!(first, Key::raw_block(&changed, 0, 256 * 1024));
     }
 
     fn fake_key(file: &FileId, offset: u64, len: u32) -> Key {
@@ -910,7 +1086,9 @@ mod tests {
         let mut files = load(&store, &dir.0).expect("load new store");
         let file = fake_file("G:\\data\\textures.rpf");
 
-        let small: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        let small: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
         let large: Vec<u8> = (0..(WRITE_MERGE_MAX + 8192))
             .map(|i| ((i * 17 + 3) & 0xff) as u8)
             .collect();
@@ -931,10 +1109,22 @@ mod tests {
             WriteOutcome::Stored
         ));
 
-        let w_small = Wanted { key: e_small.key, file: &file };
-        let w_large = Wanted { key: e_large.key, file: &file };
-        assert_eq!(w_small.get_from(&store).expect("hit small").bytes(), small.as_slice());
-        assert_eq!(w_large.get_from(&store).expect("hit large").bytes(), large.as_slice());
+        let w_small = Wanted {
+            key: e_small.key,
+            file: &file,
+        };
+        let w_large = Wanted {
+            key: e_large.key,
+            file: &file,
+        };
+        assert_eq!(
+            w_small.get_from(&store).expect("hit small").bytes(),
+            small.as_slice()
+        );
+        assert_eq!(
+            w_large.get_from(&store).expect("hit large").bytes(),
+            large.as_slice()
+        );
 
         // Append torn trailing bytes to both files and verify reload truncates cleanly.
         write_all_at(&files.index, &[0xAB; 13], files.index_end).expect("torn index");
@@ -948,8 +1138,14 @@ mod tests {
         let reloaded_files = load(&reloaded, &dir.0).expect("reload store");
         assert_eq!(reloaded_files.index_end, expected_index_end);
         assert_eq!(reloaded_files.data_end, expected_data_end);
-        assert_eq!(w_small.get_from(&reloaded).expect("reloaded small").bytes(), small.as_slice());
-        assert_eq!(w_large.get_from(&reloaded).expect("reloaded large").bytes(), large.as_slice());
+        assert_eq!(
+            w_small.get_from(&reloaded).expect("reloaded small").bytes(),
+            small.as_slice()
+        );
+        assert_eq!(
+            w_large.get_from(&reloaded).expect("reloaded large").bytes(),
+            large.as_slice()
+        );
     }
 
     #[test]
@@ -970,7 +1166,10 @@ mod tests {
         READER.with(|c| c.borrow_mut().scratch.clear());
         READER.with(|c| c.borrow_mut().scratch.shrink_to_fit());
 
-        let w_normal = Wanted { key: e_normal.key, file: &file };
+        let w_normal = Wanted {
+            key: e_normal.key,
+            file: &file,
+        };
         let first_ptr = {
             let s = w_normal.get_from(&store).expect("first read");
             assert_eq!(s.bytes(), normal.as_slice());
@@ -981,9 +1180,15 @@ mod tests {
             assert_eq!(s.bytes(), normal.as_slice());
             s.record.as_ptr() as usize
         };
-        assert_eq!(first_ptr, second_ptr, "steady-state cache hits must reuse the scratch buffer");
+        assert_eq!(
+            first_ptr, second_ptr,
+            "steady-state cache hits must reuse the scratch buffer"
+        );
 
-        let w_outlier = Wanted { key: e_outlier.key, file: &file };
+        let w_outlier = Wanted {
+            key: e_outlier.key,
+            file: &file,
+        };
         {
             let s = w_outlier.get_from(&store).expect("outlier read");
             assert_eq!(s.bytes(), outlier.as_slice());
@@ -1003,7 +1208,10 @@ mod tests {
         let file = fake_file("G:\\data\\transient.rpf");
         let payload = vec![0x33u8; 4096];
         let entry = make_entry(&file, 0x400, payload.clone());
-        let wanted = Wanted { key: entry.key, file: &file };
+        let wanted = Wanted {
+            key: entry.key,
+            file: &file,
+        };
 
         // Before `data.bin` exists, `read` returns `NoReader` without permanently
         // poisoning the thread-local reader handle.
@@ -1013,13 +1221,18 @@ mod tests {
             len: payload.len() as u32,
             crc: zlib_rs::crc32::crc32(0, &payload),
         };
-        assert!(matches!(wanted.read(&store, dummy_loc), Err(Unread::NoReader)));
+        assert!(matches!(
+            wanted.read(&store, dummy_loc),
+            Err(Unread::NoReader)
+        ));
 
         // Once the store is created, the same thread immediately succeeds.
         let mut files = load(&store, &dir.0).expect("load store");
         let mut write_buf = Vec::new();
         append_entry(&store, &mut files, &entry, &mut write_buf).expect("write entry");
-        let stored = wanted.get_from(&store).expect("reader must recover and hit");
+        let stored = wanted
+            .get_from(&store)
+            .expect("reader must recover and hit");
         assert_eq!(stored.bytes(), payload.as_slice());
     }
 
@@ -1043,11 +1256,20 @@ mod tests {
         let payload_at = loc_a.offset + (RECORD_HEAD + loc_a.path_len as usize) as u64;
         write_all_at(&files.data, &[0xFF], payload_at).expect("corrupt a");
 
-        let w_a = Wanted { key: e_a.key, file: &file };
-        let w_b = Wanted { key: e_b.key, file: &file };
+        let w_a = Wanted {
+            key: e_a.key,
+            file: &file,
+        };
+        let w_b = Wanted {
+            key: e_b.key,
+            file: &file,
+        };
         assert!(w_a.get_from(&store).is_none());
         assert!(!store.index.read().unwrap().contains_key(&e_a.key));
-        assert_eq!(w_b.get_from(&store).expect("b intact").bytes(), b.as_slice());
+        assert_eq!(
+            w_b.get_from(&store).expect("b intact").bytes(),
+            b.as_slice()
+        );
     }
 
     #[test]
@@ -1072,10 +1294,12 @@ mod tests {
         let _files = load(&reloaded, &dir.0).expect("reload store");
         assert_eq!(reloaded.index.read().unwrap().len(), count);
         for &idx in &[0, INDEX_CHUNK_RECORDS - 1, INDEX_CHUNK_RECORDS, count - 1] {
-            let w = Wanted { key: keys[idx], file: &file };
+            let w = Wanted {
+                key: keys[idx],
+                file: &file,
+            };
             let got = w.get_from(&reloaded).expect("entry present");
             assert_eq!(got.bytes(), vec![(idx & 0xff) as u8; 64].as_slice());
         }
     }
-
 }
